@@ -1,5 +1,6 @@
 import argparse
 import logging
+import queue
 import tkinter as tk
 from core.database import init_db
 from core.services import (
@@ -33,6 +34,11 @@ class AppController:
         self.bolsista_prompted = False
         self.ota_check_started = False
         self.ota_info = None
+        self.ota_check_status = None
+        self.ota_check_error = None
+        self._ota_check_job = None
+        self._ota_check_queue = None
+        self._ota_apply_in_progress = False
         self._sheets_boot_job = None
         self._sheets_boot_queue = None
 
@@ -61,7 +67,7 @@ class AppController:
 
     def cleanup(self):
         self._destroyed = True
-        for job_attr in ("_boot_job", "_bolsista_job", "_sheets_boot_job"):
+        for job_attr in ("_boot_job", "_bolsista_job", "_sheets_boot_job", "_ota_check_job"):
             job_id = getattr(self, job_attr, None)
             if job_id:
                 try:
@@ -70,6 +76,7 @@ class AppController:
                     pass
                 setattr(self, job_attr, None)
         self._sheets_boot_queue = None
+        self._ota_check_queue = None
 
     def _schedule_boot_once(self):
         if self.boot_completed or getattr(self, "_destroyed", False):
@@ -308,12 +315,24 @@ class AppController:
             self._bolsista_job = self.root.after(600, self._prompt_bolsista_boot)
         if not self.ota_check_started:
             self.ota_check_started = True
-            iniciar_verificacao_ota_async(
-                self.config,
-                lambda res: self.root.after(0, lambda: self._on_ota_result(res))
-                if self._root_exists()
-                else None,
-            )
+            ota_q = iniciar_verificacao_ota_async(self.config)
+            if isinstance(ota_q, queue.Queue):
+                self._ota_check_queue = ota_q
+                if self._root_exists() and self._ota_check_job is None:
+                    self._ota_check_job = self.root.after(150, self._poll_ota_check)
+
+    def _poll_ota_check(self):
+        self._ota_check_job = None
+        if not self._root_exists() or self._ota_check_queue is None:
+            return
+        try:
+            res = self._ota_check_queue.get_nowait()
+        except queue.Empty:
+            if self._root_exists():
+                self._ota_check_job = self.root.after(150, self._poll_ota_check)
+            return
+        self._ota_check_queue = None
+        self._on_ota_result(res)
 
     def _prompt_bolsista_boot(self):
         self._bolsista_job = None
@@ -330,17 +349,53 @@ class AppController:
     def _trigger_ota(self):
         if not self.ota_info or not self.ota_info.get("disponivel"):
             return
+        if self._ota_apply_in_progress:
+            return
+        self._ota_apply_in_progress = True
+
+        def _on_apply_done(_res):
+            self._ota_apply_in_progress = False
+
         from ui.dialogs import executar_fluxo_ota_ui
-        executar_fluxo_ota_ui(self.root, self.ota_info, self.config)
+        try:
+            handle = executar_fluxo_ota_ui(
+                self.root,
+                self.ota_info,
+                self.config,
+                on_done=_on_apply_done,
+            )
+            if handle is None:
+                self._ota_apply_in_progress = False
+        except Exception:
+            self._ota_apply_in_progress = False
+            raise
 
     def _on_ota_result(self, info_ota):
         if not self._root_exists():
             return
-        if not info_ota or not info_ota.get("disponivel"):
+        if (
+            not isinstance(info_ota, dict)
+            or info_ota.get("status") == "error"
+            or info_ota.get("ok") is False
+        ):
             self.ota_info = None
+            self.ota_check_status = "error"
+            self.ota_check_error = (
+                info_ota.get("erro")
+                if isinstance(info_ota, dict)
+                else "Resposta inválida na verificação OTA."
+            ) or "Falha ao verificar atualizações."
+            logging.getLogger(__name__).warning("Falha na verificação OTA: %s", self.ota_check_error)
             return
+        if not info_ota.get("disponivel"):
+            self.ota_info = None
+            self.ota_check_status = "up_to_date"
+            self.ota_check_error = None
+            return
+        self.ota_check_status = "update_available"
+        self.ota_check_error = None
         self.ota_info = info_ota
-        if not self.current_app:
+        if not self.current_app or getattr(self.current_app, "_destroyed", False):
             return
         if self.mode == "kiosk" and hasattr(self.current_app, "registrar_ota_disponivel"):
             self.current_app.registrar_ota_disponivel(info_ota, on_trigger_ota=self._trigger_ota)

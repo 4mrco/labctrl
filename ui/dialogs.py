@@ -540,6 +540,7 @@ def popup_sem_matricula(parent: tk.Tk | tk.Toplevel) -> tuple[str, str] | None:
 from tkinter import ttk, messagebox, filedialog
 import csv
 import logging
+import queue
 import threading
 from datetime import datetime
 from core.config import VERSAO_ATUAL
@@ -552,7 +553,7 @@ from core.database import (
 )
 from core.services import (
     agora, datas_semana_atual, iniciar_turno_bolsista,
-    postergar_ota_hoje, baixar_e_aplicar_ota
+    postergar_ota_hoje, baixar_e_aplicar_ota, iniciar_aplicacao_ota_async
 )
 
 log = logging.getLogger(__name__)
@@ -718,11 +719,35 @@ def dialog_reinicio_obrigatorio_ota(parent: tk.Tk | tk.Toplevel, versao_nova: st
     win.wait_window()
 
 
-def executar_fluxo_ota_ui(parent: tk.Tk | tk.Toplevel, info_ota: dict, config: dict | None = None) -> None:
-    """Exibe progresso do download/aplicação OTA em thread separada e abre tela de reinício."""
+def executar_fluxo_ota_ui(
+    parent: tk.Tk | tk.Toplevel,
+    info_ota: dict,
+    config: dict | None = None,
+    *,
+    base_dir: str | None = None,
+    opener=None,
+    poll_ms: int = 100,
+    on_done=None,
+):
+    """Exibe progresso do download/aplicação OTA consumindo resultado via queue.Queue na thread Tk."""
     t = TEMAS["default"]
     bg, fg = t["bg"], t["fg"]
     top_root = parent.winfo_toplevel()
+
+    def _top_root_exists() -> bool:
+        try:
+            return bool(top_root.winfo_exists())
+        except (tk.TclError, AttributeError):
+            return False
+
+    if not _top_root_exists():
+        if on_done is not None:
+            try:
+                on_done(None)
+            except Exception:
+                pass
+        return None
+
     versao_nova = info_ota.get("versao_nova", "")
     zipball_url = info_ota.get("zipball_url", "")
 
@@ -742,28 +767,88 @@ def executar_fluxo_ota_ui(parent: tk.Tk | tk.Toplevel, info_ota: dict, config: d
         font=("Segoe UI", 10),
     ).pack(padx=24, pady=36)
 
-    def _on_done(erro: Exception | None):
+    state = {"job": None, "cancelled": False, "done": False}
+    result_queue = iniciar_aplicacao_ota_async(
+        zipball_url,
+        base_dir=base_dir,
+        opener=opener,
+        versao_nova=versao_nova,
+    )
+
+    def _on_root_destroy(event=None):
+        if event is not None and getattr(event, "widget", None) is not top_root:
+            return
+        if state["done"]:
+            return
+        state["cancelled"] = True
+        job_id = state.get("job")
+        if job_id:
+            try:
+                top_root.after_cancel(job_id)
+            except (tk.TclError, ValueError, AttributeError):
+                pass
+            state["job"] = None
+
+    try:
+        top_root.bind("<Destroy>", _on_root_destroy, add="+")
+    except (tk.TclError, AttributeError):
+        pass
+
+    def _safe_destroy_wait_win():
         try:
-            wait_win.destroy()
-        except Exception:
+            if wait_win.winfo_exists():
+                wait_win.destroy()
+        except (tk.TclError, AttributeError):
             pass
-        if erro is not None:
-            messagebox.showerror("Falha na Atualização", str(erro), parent=top_root)
-        else:
+
+    def _finish(res: dict):
+        state["done"] = True
+        state["job"] = None
+        if state["cancelled"] or not _top_root_exists():
+            return
+        _safe_destroy_wait_win()
+        if not _top_root_exists():
+            return
+
+        if res.get("ok") is True and res.get("status") == "applied":
             dialog_reinicio_obrigatorio_ota(top_root, versao_nova)
+        elif (
+            res.get("status") == "rollback_incomplete"
+            or (res.get("rollback_executed") and res.get("rollback_ok") is False)
+        ):
+            msg = str(res.get("erro") or "Recuperação automática incompleta após falha OTA.")
+            orient = str(res.get("orientacao") or "").strip()
+            if orient and orient not in msg:
+                msg = f"{msg}\n\n{orient}"
+            messagebox.showerror(
+                "Recuperação Incompleta na Atualização",
+                msg,
+                parent=top_root,
+            )
+        else:
+            msg = str(res.get("erro") or "Falha desconhecida ao aplicar a atualização.")
+            messagebox.showerror("Falha na Atualização", msg, parent=top_root)
 
-    def _worker():
-        err = None
-        try:
-            baixar_e_aplicar_ota(zipball_url)
-        except Exception as e:
-            err = e
-        try:
-            top_root.after(0, lambda: _on_done(err))
-        except Exception:
-            pass
+        if on_done is not None:
+            try:
+                on_done(res)
+            except Exception:
+                pass
 
-    threading.Thread(target=_worker, daemon=True).start()
+    def _poll():
+        state["job"] = None
+        if state["cancelled"] or state["done"] or not _top_root_exists():
+            return
+        try:
+            res = result_queue.get_nowait()
+        except queue.Empty:
+            if not state["cancelled"] and _top_root_exists():
+                state["job"] = top_root.after(poll_ms, _poll)
+            return
+        _finish(res)
+
+    state["job"] = top_root.after(poll_ms, _poll)
+    return {"queue": result_queue, "wait_win": wait_win, "state": state}
 
 
 def dialog_atualizacao_disponivel(parent: tk.Tk | tk.Toplevel, info_ota: dict, config: dict,

@@ -1,7 +1,9 @@
 import sqlite3
 import copy
+import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import glob
@@ -2375,69 +2377,192 @@ def postergar_ota_hoje(config: dict) -> None:
     save_config(config)
 
 
-def verificar_atualizacao_ota(config: dict, opener=None) -> dict:
-    """Consulta a última release no GitHub (timeout 5s, falha 100% silenciosa).
+class OtaUpdateError(RuntimeError):
+    """Erro estruturado da aplicação OTA com status verificável do rollback."""
 
-    Retorna dict:
-      {"disponivel": False} ou
-      {"disponivel": True, "versao_nova": str, "tag_name": str, "zipball_url": str, "notas": str}
+    def __init__(
+        self,
+        message: str,
+        *,
+        rollback_executed: bool = False,
+        rollback_ok: bool | None = None,
+        rollback_failures: list[str] | None = None,
+        rollback_dir: str = "",
+        recovery_guidance: str | None = None,
+        cause: Exception | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.rollback_executed = bool(rollback_executed)
+        self.rollback_ok = rollback_ok
+        self.rollback_failures = list(rollback_failures or [])
+        self.rollback_dir = rollback_dir
+        self.recovery_guidance = recovery_guidance
+        self.cause = cause
+
+
+def _sha256_file_ota(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verificar_atualizacao_ota(config: dict, opener=None) -> dict:
+    """Consulta a última release no GitHub (timeout 5s).
+
+    Retorna dict distinguindo claramente atualização disponível, sem atualização e erro:
+      - {"ok": True,  "status": "update_available", "disponivel": True,
+         "versao_nova": str, "tag_name": str, "zipball_url": str, "notas": str, "erro": None}
+      - {"ok": True,  "status": "up_to_date",       "disponivel": False, "erro": None}
+      - {"ok": False, "status": "error",            "disponivel": False, "erro": str}
     """
+    if not isinstance(config, dict):
+        return {
+            "ok": False,
+            "status": "error",
+            "disponivel": False,
+            "erro": "Configuração inválida para verificação OTA.",
+        }
+
     owner = (config.get("repo_updater_owner") or "4mrco").strip()
     repo = (config.get("repo_updater_name") or "labctrl").strip()
     if not owner or not repo:
-        return {"disponivel": False}
+        return {
+            "ok": False,
+            "status": "error",
+            "disponivel": False,
+            "erro": "Repositório OTA não configurado.",
+        }
 
-    url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "LabCTRL-OTA",
-        },
-    )
     open_fn = opener if opener is not None else urllib.request.urlopen
 
     try:
+        url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "LabCTRL-OTA",
+            },
+        )
         with open_fn(req, timeout=5) as resp:
             status = getattr(resp, "status", 200)
             if status != 200:
-                return {"disponivel": False}
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "disponivel": False,
+                    "erro": f"Consulta de atualização retornou HTTP {status}.",
+                }
             raw = resp.read().decode("utf-8")
         data = json.loads(raw)
         if not isinstance(data, dict):
-            return {"disponivel": False}
+            return {
+                "ok": False,
+                "status": "error",
+                "disponivel": False,
+                "erro": "Resposta inválida ao consultar atualizações.",
+            }
         tag_name = str(data.get("tag_name") or "").strip()
-        zipball_url = str(data.get("zipball_url") or "").strip()
-        if not tag_name or not zipball_url:
-            return {"disponivel": False}
+        if not tag_name:
+            return {
+                "ok": False,
+                "status": "error",
+                "disponivel": False,
+                "erro": "Resposta da release sem tag de versão.",
+            }
         if not comparar_versoes_ota(tag_name, VERSAO_ATUAL):
-            return {"disponivel": False}
+            return {
+                "ok": True,
+                "status": "up_to_date",
+                "disponivel": False,
+                "erro": None,
+            }
+        zipball_url = str(data.get("zipball_url") or "").strip()
+        if not zipball_url:
+            return {
+                "ok": False,
+                "status": "error",
+                "disponivel": False,
+                "erro": "Release mais nova sem URL de pacote ZIP.",
+            }
         rem_tuple = parse_semver(tag_name)
         versao_str = f"{rem_tuple[0]}.{rem_tuple[1]}.{rem_tuple[2]}"
         return {
+            "ok": True,
+            "status": "update_available",
             "disponivel": True,
             "versao_nova": versao_str,
             "tag_name": tag_name,
             "zipball_url": zipball_url,
             "notas": str(data.get("body") or ""),
+            "erro": None,
         }
-    except Exception:
-        return {"disponivel": False}
+    except Exception as e:
+        return {
+            "ok": False,
+            "status": "error",
+            "disponivel": False,
+            "erro": str(e) or type(e).__name__,
+        }
 
 
-def iniciar_verificacao_ota_async(config: dict, callback) -> threading.Thread:
-    """Dispara verificação OTA em thread daemon e invoca callback(resultado)."""
+def iniciar_verificacao_ota_async(config: dict, *, opener=None) -> queue.Queue:
+    """Dispara verificação OTA em thread daemon e publica exatamente 1 resultado na fila."""
+    result_queue: queue.Queue = queue.Queue()
+    cfg_snapshot = copy.deepcopy(config) if isinstance(config, dict) else {}
+
     def _worker():
-        res = verificar_atualizacao_ota(config)
-        if callback:
-            try:
-                callback(res)
-            except Exception:
-                pass
+        try:
+            res = verificar_atualizacao_ota(cfg_snapshot, opener=opener)
+            if not isinstance(res, dict):
+                res = {
+                    "ok": False,
+                    "status": "error",
+                    "disponivel": False,
+                    "erro": "Retorno inválido na verificação OTA.",
+                }
+            else:
+                res = dict(res)
+                if "status" not in res:
+                    if res.get("disponivel") is True:
+                        res["ok"] = True
+                        res["status"] = "update_available"
+                        res.setdefault("erro", None)
+                    elif res.get("ok") is False:
+                        res["status"] = "error"
+                        res["disponivel"] = False
+                        res.setdefault("erro", "Falha ao verificar atualizações.")
+                    else:
+                        res["ok"] = True
+                        res["status"] = "up_to_date"
+                        res["disponivel"] = False
+                        res.setdefault("erro", None)
+        except Exception as e:
+            log.error("Exceção no worker de verificação OTA: %s", e)
+            res = {
+                "ok": False,
+                "status": "error",
+                "disponivel": False,
+                "erro": str(e) or type(e).__name__,
+            }
+        result_queue.put(res)
 
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    return t
+    try:
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+    except Exception as e:
+        log.error("Falha ao iniciar thread de verificação OTA: %s", e)
+        result_queue.put(
+            {
+                "ok": False,
+                "status": "error",
+                "disponivel": False,
+                "erro": str(e) or type(e).__name__,
+            }
+        )
+    return result_queue
 
 
 def baixar_pacote_ota(zipball_url: str, dest_zip_path: str, opener=None) -> str:
@@ -2569,11 +2694,12 @@ def _copiar_arquivo_atomico_ota(src_file: str, dst_file: str) -> None:
         raise
 
 
-def aplicar_atualizacao_ota(candidate_root: str, base_dir: str = BASE_DIR) -> None:
+def aplicar_atualizacao_ota(candidate_root: str, base_dir: str | None = None) -> None:
     """Cria snapshot de rollback em temp/ota/rollback/ e substitui atomicamente
     apenas os arquivos da whitelist em base_dir. Em caso de falha parcial,
-    restaura a versão anterior a partir do rollback.
+    restaura originais, remove criações da tentativa e verifica o estado em disco.
     """
+    target_base = BASE_DIR if base_dir is None else base_dir
     for req_rel in OTA_REQUIRED_FILES:
         req_abs = os.path.join(candidate_root, *req_rel.split("/"))
         if not os.path.isfile(req_abs):
@@ -2583,49 +2709,180 @@ def aplicar_atualizacao_ota(candidate_root: str, base_dir: str = BASE_DIR) -> No
     if not novos_rel:
         raise ValueError("Nenhum arquivo elegível encontrado na whitelist do pacote.")
 
-    rollback_dir = os.path.join(base_dir, "temp", "ota", "rollback")
-    shutil.rmtree(rollback_dir, ignore_errors=True)
-    os.makedirs(rollback_dir, exist_ok=True)
+    elegiveis_aplicar = [
+        rel for rel in novos_rel
+        if rel.split("/")[0] not in OTA_PROTECTED_NAMES
+        and not rel.endswith((".db", ".log", ".tmp"))
+    ]
+    if not elegiveis_aplicar:
+        raise ValueError("Nenhum arquivo elegível encontrado na whitelist do pacote.")
 
-    atuais_rel = coletar_arquivos_whitelist(base_dir)
-    for rel in atuais_rel:
-        src_cur = os.path.join(base_dir, *rel.split("/"))
-        dst_rb = os.path.join(rollback_dir, *rel.split("/"))
-        _copiar_arquivo_atomico_ota(src_cur, dst_rb)
+    rollback_dir = os.path.join(target_base, "temp", "ota", "rollback")
+    atuais_rel = coletar_arquivos_whitelist(target_base)
+    atuais_set = set(atuais_rel)
+    criacoes_previstas = [rel for rel in elegiveis_aplicar if rel not in atuais_set]
+    dirs_existentes_antes = {
+        d for d in OTA_DIRS_EXTS if os.path.isdir(os.path.join(target_base, d))
+    }
+
+    hashes_originais: dict[str, str] = {}
+    try:
+        shutil.rmtree(rollback_dir, ignore_errors=True)
+        os.makedirs(rollback_dir, exist_ok=True)
+        for rel in atuais_rel:
+            src_cur = os.path.join(target_base, *rel.split("/"))
+            dst_rb = os.path.join(rollback_dir, *rel.split("/"))
+            orig_hash = _sha256_file_ota(src_cur)
+            _copiar_arquivo_atomico_ota(src_cur, dst_rb)
+            rb_hash = _sha256_file_ota(dst_rb)
+            if rb_hash != orig_hash:
+                raise IOError(f"Snapshot de rollback inconsistente para {rel}.")
+            hashes_originais[rel] = orig_hash
+    except Exception as e:
+        log.error("Falha ao criar snapshot de rollback OTA: %s", e)
+        raise OtaUpdateError(
+            f"A atualização foi interrompida antes de alterar arquivos locais ({e}).",
+            rollback_executed=False,
+            rollback_ok=None,
+            rollback_failures=[],
+            rollback_dir=rollback_dir,
+            cause=e,
+        ) from e
+
+    tocados_originais: set[str] = set()
+    tocados_criados: set[str] = set()
 
     try:
-        for rel in novos_rel:
-            top_seg = rel.split("/")[0]
-            if top_seg in OTA_PROTECTED_NAMES or rel.endswith((".db", ".log", ".tmp")):
-                continue
+        for rel in elegiveis_aplicar:
             src_new = os.path.join(candidate_root, *rel.split("/"))
-            dst_inst = os.path.join(base_dir, *rel.split("/"))
+            dst_inst = os.path.join(target_base, *rel.split("/"))
+            if rel in atuais_set:
+                tocados_originais.add(rel)
+            else:
+                tocados_criados.add(rel)
             _copiar_arquivo_atomico_ota(src_new, dst_inst)
     except Exception as e:
-        log.error("Falha durante aplicação OTA; iniciando rollback: %s", e)
+        log.error("Falha durante aplicação OTA; iniciando rollback verificável: %s", e)
+        rollback_failures: list[str] = []
+
+        # 1. Restaurar originais alterados ou divergentes
         for rel in atuais_rel:
             rb_src = os.path.join(rollback_dir, *rel.split("/"))
-            rb_dst = os.path.join(base_dir, *rel.split("/"))
-            if os.path.isfile(rb_src):
+            rb_dst = os.path.join(target_base, *rel.split("/"))
+            expected_hash = hashes_originais.get(rel)
+            precisa_restaurar = rel in tocados_originais
+            if not precisa_restaurar:
+                if not os.path.isfile(rb_dst):
+                    precisa_restaurar = True
+                else:
+                    try:
+                        precisa_restaurar = (
+                            expected_hash is not None and _sha256_file_ota(rb_dst) != expected_hash
+                        )
+                    except OSError:
+                        precisa_restaurar = True
+            if not precisa_restaurar:
+                continue
+            if not os.path.isfile(rb_src):
+                rollback_failures.append(rel)
+                log.error("Backup de rollback ausente para %s", rel)
+                continue
+            try:
+                _copiar_arquivo_atomico_ota(rb_src, rb_dst)
+            except Exception as rb_err:
+                rollback_failures.append(rel)
+                log.error("Erro ao restaurar %s no rollback: %s", rel, rb_err)
+
+        # 2. Remover criações da tentativa e eventuais .ota.tmp
+        for rel in criacoes_previstas:
+            dst_new = os.path.join(target_base, *rel.split("/"))
+            if os.path.lexists(dst_new):
                 try:
-                    _copiar_arquivo_atomico_ota(rb_src, rb_dst)
-                except Exception as rb_err:
-                    log.error("Erro ao restaurar %s no rollback: %s", rel, rb_err)
-        raise RuntimeError(f"A atualização falhou e a versão anterior foi restaurada ({e}).") from e
+                    os.remove(dst_new)
+                except Exception as rm_err:
+                    rollback_failures.append(rel)
+                    log.error("Erro ao remover criação %s no rollback: %s", rel, rm_err)
+            tmp_new = f"{dst_new}.ota.tmp"
+            if os.path.lexists(tmp_new):
+                try:
+                    os.remove(tmp_new)
+                except Exception as rm_err:
+                    rollback_failures.append(f"{rel}.ota.tmp")
+                    log.error("Erro ao remover temporário %s no rollback: %s", tmp_new, rm_err)
+
+        # 3. Remover diretórios da whitelist criados vazios pela tentativa
+        for subdir in OTA_DIRS_EXTS:
+            if subdir in dirs_existentes_antes:
+                continue
+            dir_path = os.path.join(target_base, subdir)
+            if os.path.isdir(dir_path):
+                try:
+                    if not os.listdir(dir_path):
+                        os.rmdir(dir_path)
+                except OSError as rm_dir_err:
+                    log.error("Aviso ao remover diretório vazio %s no rollback: %s", dir_path, rm_dir_err)
+
+        # 4. Verificação pós-rollback em disco
+        for rel, expected_hash in hashes_originais.items():
+            dst_path = os.path.join(target_base, *rel.split("/"))
+            if not os.path.isfile(dst_path):
+                rollback_failures.append(rel)
+                continue
+            try:
+                if _sha256_file_ota(dst_path) != expected_hash:
+                    rollback_failures.append(rel)
+            except OSError:
+                rollback_failures.append(rel)
+
+        for rel in criacoes_previstas:
+            dst_path = os.path.join(target_base, *rel.split("/"))
+            if os.path.lexists(dst_path):
+                rollback_failures.append(rel)
+            if os.path.lexists(f"{dst_path}.ota.tmp"):
+                rollback_failures.append(f"{rel}.ota.tmp")
+
+        failures_dedup = list(dict.fromkeys(rollback_failures))
+        if not failures_dedup:
+            raise OtaUpdateError(
+                f"A atualização falhou e a versão anterior foi restaurada e verificada ({e}).",
+                rollback_executed=True,
+                rollback_ok=True,
+                rollback_failures=[],
+                rollback_dir=rollback_dir,
+                cause=e,
+            ) from e
+
+        guidance = (
+            "Recuperação manual necessária: baixe e extraia um pacote ZIP conhecido da versão "
+            "anterior sobre esta pasta preservando lab.db, config.json, backups/ e exports/. "
+            f"O snapshot de rollback permanece em {rollback_dir}."
+        )
+        arquivos_txt = ", ".join(failures_dedup)
+        raise OtaUpdateError(
+            f"A atualização falhou e a recuperação automática ficou incompleta "
+            f"(arquivos afetados: {arquivos_txt}). {guidance}",
+            rollback_executed=True,
+            rollback_ok=False,
+            rollback_failures=failures_dedup,
+            rollback_dir=rollback_dir,
+            recovery_guidance=guidance,
+            cause=e,
+        ) from e
 
 
-def baixar_e_aplicar_ota(zipball_url: str, base_dir: str = BASE_DIR, opener=None) -> None:
+def baixar_e_aplicar_ota(zipball_url: str, base_dir: str | None = None, opener=None) -> None:
     """Executa o fluxo completo de download, validação, extração, backup de rollback,
     aplicação da whitelist e limpeza de staging.
     """
-    ota_dir = os.path.join(base_dir, "temp", "ota")
+    target_base = BASE_DIR if base_dir is None else base_dir
+    ota_dir = os.path.join(target_base, "temp", "ota")
     os.makedirs(ota_dir, exist_ok=True)
     zip_path = os.path.join(ota_dir, "release.zip")
     extract_dir = os.path.join(ota_dir, "extracted")
 
     baixar_pacote_ota(zipball_url, zip_path, opener=opener)
     candidate_root = validar_e_extrair_zip_ota(zip_path, extract_dir)
-    aplicar_atualizacao_ota(candidate_root, base_dir=base_dir)
+    aplicar_atualizacao_ota(candidate_root, base_dir=target_base)
 
     # Limpeza pós-sucesso (preservando temp/ota/rollback/)
     if os.path.exists(zip_path):
@@ -2634,3 +2891,72 @@ def baixar_e_aplicar_ota(zipball_url: str, base_dir: str = BASE_DIR, opener=None
         except OSError:
             pass
     shutil.rmtree(extract_dir, ignore_errors=True)
+
+
+def iniciar_aplicacao_ota_async(
+    zipball_url: str,
+    *,
+    base_dir: str | None = None,
+    opener=None,
+    versao_nova: str = "",
+) -> queue.Queue:
+    """Executa baixar_e_aplicar_ota em thread daemon e publica exatamente 1 resultado na fila."""
+    result_queue: queue.Queue = queue.Queue()
+
+    def _result_from_exc(exc: Exception) -> dict:
+        if isinstance(exc, OtaUpdateError):
+            if exc.rollback_executed and exc.rollback_ok is False:
+                status = "rollback_incomplete"
+            elif exc.rollback_executed and exc.rollback_ok is True:
+                status = "rolled_back"
+            else:
+                status = "failed"
+            return {
+                "ok": False,
+                "status": status,
+                "versao_nova": versao_nova,
+                "rollback_executed": exc.rollback_executed,
+                "rollback_ok": exc.rollback_ok,
+                "rollback_failures": list(exc.rollback_failures),
+                "rollback_dir": exc.rollback_dir,
+                "erro": str(exc),
+                "orientacao": exc.recovery_guidance,
+            }
+        return {
+            "ok": False,
+            "status": "failed",
+            "versao_nova": versao_nova,
+            "rollback_executed": False,
+            "rollback_ok": None,
+            "rollback_failures": [],
+            "rollback_dir": "",
+            "erro": str(exc) or type(exc).__name__,
+            "orientacao": None,
+        }
+
+    def _worker():
+        try:
+            baixar_e_aplicar_ota(zipball_url, base_dir=base_dir, opener=opener)
+            res = {
+                "ok": True,
+                "status": "applied",
+                "versao_nova": versao_nova,
+                "rollback_executed": False,
+                "rollback_ok": None,
+                "rollback_failures": [],
+                "rollback_dir": "",
+                "erro": None,
+                "orientacao": None,
+            }
+        except Exception as e:
+            log.error("Exceção no worker de aplicação OTA: %s", e)
+            res = _result_from_exc(e)
+        result_queue.put(res)
+
+    try:
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+    except Exception as e:
+        log.error("Falha ao iniciar thread de aplicação OTA: %s", e)
+        result_queue.put(_result_from_exc(e))
+    return result_queue
