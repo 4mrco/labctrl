@@ -127,8 +127,9 @@ from ui.dialogs import (
 # ─────────────────────────────────────────────
 
 class App:
-    def __init__(self, root: tk.Tk, on_switch_mode=None, config=None):
+    def __init__(self, root: tk.Tk, on_switch_mode=None, config=None, on_sheets_activity=None):
         self.on_switch_mode = on_switch_mode
+        self._on_sheets_activity = on_sheets_activity
         self.root = root
         self.root.title("")
         self.root.minsize(820, 400)
@@ -1406,7 +1407,7 @@ class App:
                 except Exception as e:
                     log.error("Erro na verificação de backups no Dashboard: %s", e)
 
-                if tem_sync_sheets_ativo() and self._sheets_poll_job is None:
+                if tem_sync_sheets_ativo():
                     self._agendar_poll_sheets()
             self._relogio_initial_tick = False
         except Exception as e:
@@ -1665,7 +1666,11 @@ class App:
     # ── Google Sheets Sync ───────────────────
 
     def _agendar_poll_sheets(self):
-        if self._sheets_poll_job is None:
+        on_activity = getattr(self, "_on_sheets_activity", None)
+        if on_activity is not None:
+            on_activity()
+            return
+        if self._sheets_poll_job is None and not getattr(self, "_destroyed", False):
             self._sheets_poll_job = self.root.after(200, self._poll_sheets_sync)
 
     def _apresentar_resultado_sheets(self, res: dict):

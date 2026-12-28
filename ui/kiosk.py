@@ -165,8 +165,9 @@ def _mix(c1: str, c2: str, t: float) -> str:
 
 
 class KioskFrame(tk.Frame):
-    def __init__(self, parent, on_switch_mode=None, config=None):
+    def __init__(self, parent, on_switch_mode=None, config=None, on_sheets_activity=None):
         self.on_switch_mode = on_switch_mode
+        self._on_sheets_activity = on_sheets_activity
         self.config = config if config is not None else load_config()
         self._clock_initial_tick = True
         super().__init__(parent, bg=BG)
@@ -218,7 +219,7 @@ class KioskFrame(tk.Frame):
         self._tick_clock()
         self._refresh_map()
         if tem_sync_sheets_ativo():
-            self._sheets_poll_job = self.after(200, self._poll_sheets_sync)
+            self._agendar_poll_sheets()
         self._focus_entry()
         self._init_focus_jobs = [
             self.after(150, self._focus_entry),
@@ -574,8 +575,8 @@ class KioskFrame(tk.Frame):
                 except Exception as e:
                     log.error("Erro na verificação de backups no Kiosk: %s", e)
 
-                if tem_sync_sheets_ativo() and self._sheets_poll_job is None:
-                    self._sheets_poll_job = self.after(200, self._poll_sheets_sync)
+                if tem_sync_sheets_ativo():
+                    self._agendar_poll_sheets()
             self._clock_initial_tick = False
         except Exception as e:
             log.error("Erro inesperado no _tick_clock do Kiosk: %s", e)
@@ -587,14 +588,22 @@ class KioskFrame(tk.Frame):
                 except (tk.TclError, AttributeError):
                     pass
 
+    def _agendar_poll_sheets(self):
+        on_activity = getattr(self, "_on_sheets_activity", None)
+        if on_activity is not None:
+            on_activity()
+            return
+        if self._sheets_poll_job is None and not getattr(self, "_destroyed", False):
+            self._sheets_poll_job = self.after(200, self._poll_sheets_sync)
+
     def _verificar_contingencia_sheets(self):
         try:
             iniciou = iniciar_ciclo_recuperacao_sheets(self.config)
         except Exception as e:
             log.error("Erro ao iniciar contingência Google Sheets no Kiosk: %s", e)
             return
-        if (iniciou or tem_sync_sheets_ativo()) and self._sheets_poll_job is None:
-            self._sheets_poll_job = self.after(200, self._poll_sheets_sync)
+        if iniciou or tem_sync_sheets_ativo():
+            self._agendar_poll_sheets()
 
     def _poll_sheets_sync(self):
         import queue

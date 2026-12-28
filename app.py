@@ -26,16 +26,96 @@ class AppController:
         self.current_app = None
         self.boot_results = None
         self.boot_completed = False
+        self._boot_executed = False
+        self._boot_job = None
+        self._bolsista_job = None
+        self._destroyed = False
         self.bolsista_prompted = False
         self.ota_check_started = False
         self.ota_info = None
         self._sheets_boot_job = None
         self._sheets_boot_queue = None
+
+        try:
+            self.root.bind("<Destroy>", self._on_root_destroy, add="+")
+        except Exception:
+            pass
         
         # Load theme colors
         self.config = load_config()
         
         self.switch_mode(self.mode)
+
+    def _root_exists(self) -> bool:
+        if getattr(self, "_destroyed", False):
+            return False
+        try:
+            return bool(self.root.winfo_exists())
+        except (tk.TclError, AttributeError):
+            return False
+
+    def _on_root_destroy(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        self.cleanup()
+
+    def cleanup(self):
+        self._destroyed = True
+        for job_attr in ("_boot_job", "_bolsista_job", "_sheets_boot_job"):
+            job_id = getattr(self, job_attr, None)
+            if job_id:
+                try:
+                    self.root.after_cancel(job_id)
+                except (tk.TclError, ValueError, AttributeError):
+                    pass
+                setattr(self, job_attr, None)
+        self._sheets_boot_queue = None
+
+    def _schedule_boot_once(self):
+        if self.boot_completed or getattr(self, "_destroyed", False):
+            return
+        self.boot_completed = True
+        self._boot_job = self.root.after(500, self._execute_boot)
+
+    def _execute_boot(self):
+        self._boot_job = None
+        if self._boot_executed or not self._root_exists():
+            return
+        self._boot_executed = True
+        if self.mode == "dashboard" and self.current_app and hasattr(self.current_app, "_boot_checks"):
+            self._run_dashboard_boot()
+        else:
+            self.run_boot_silently()
+
+    def ensure_sheets_poller(self):
+        if not self._root_exists():
+            return
+        if self._sheets_boot_job is None and (
+            tem_sync_sheets_ativo() or self._sheets_boot_queue is not None
+        ):
+            self._sheets_boot_job = self.root.after(200, self._poll_boot_sheets_sync)
+
+    def _deliver_sheets_result(self, res: dict):
+        if (
+            self.mode == "dashboard"
+            and self.current_app
+            and not getattr(self.current_app, "_destroyed", False)
+        ):
+            if hasattr(self.current_app, "_apresentar_resultado_sheets"):
+                self.current_app._apresentar_resultado_sheets(res)
+            else:
+                from ui.dialogs import mostrar_toast
+                aba = res.get("mes_aba") or formatar_mes_aba_sheets(res.get("mes", ""))
+                if res.get("ok"):
+                    mostrar_toast(self.root, f"Google Sheets sincronizado ({aba})")
+                else:
+                    err = res.get("error") or "Erro de conexão"
+                    mostrar_toast(self.root, f"Falha ao sincronizar Google Sheets ({err})")
+        else:
+            if not isinstance(self.boot_results, dict):
+                self.boot_results = {}
+            self.boot_results["sheets_sync"] = res
+            self.boot_results.setdefault("sheets_sync_list", []).append(res)
         
     def switch_mode(self, new_mode):
         if self.current_app:
@@ -90,73 +170,79 @@ class AppController:
             _maximize()
             self.root.unbind("<Escape>")
         
-        self.current_app = KioskFrame(self.root, on_switch_mode=lambda: self.switch_mode("dashboard"), config=self.config)
+        self.current_app = KioskFrame(
+            self.root,
+            on_switch_mode=lambda: self.switch_mode("dashboard"),
+            config=self.config,
+            on_sheets_activity=self.ensure_sheets_poller,
+        )
         self.current_app.pack(fill="both", expand=True)
 
         if self.ota_info and self.ota_info.get("disponivel"):
             self.current_app.registrar_ota_disponivel(self.ota_info, on_trigger_ota=self._trigger_ota)
         
-        # In kiosk, boot operations run silently in background
-        if not self.boot_completed:
-            self.root.after(500, self.run_boot_silently)
+        # Reserve boot execution once before scheduling after(500)
+        self._schedule_boot_once()
             
     def run_boot_silently(self):
+        if not self._root_exists():
+            return
+        self.boot_completed = True
+        self._boot_executed = True
         self.boot_results = run_boot_operations(self.config)
         if self.boot_results.get("export"):
-            finalizar_export_silencioso(self.boot_results["export"]["mes"], self.boot_results["export"]["dados"], self.config)
+            nome_arq = finalizar_export_silencioso(
+                self.boot_results["export"]["mes"],
+                self.boot_results["export"]["dados"],
+                self.config,
+            )
+            self.boot_results["export_result"] = nome_arq
         if self.boot_results.get("sheets_pending") or self.boot_results.get("sheets_pending_months"):
             if iniciar_ciclo_recuperacao_sheets(self.config):
-                self._sheets_boot_job = self.root.after(200, self._poll_boot_sheets_sync)
-        self.boot_completed = True
+                self.ensure_sheets_poller()
+        elif tem_sync_sheets_ativo():
+            self.ensure_sheets_poller()
         self._schedule_post_boot_tasks()
 
     def _poll_boot_sheets_sync(self):
         self._sheets_boot_job = None
-        resultados = processar_fila_sheets(self.config)
+        if not self._root_exists():
+            return
+        try:
+            resultados = processar_fila_sheets(self.config)
 
-        if not resultados and self._sheets_boot_queue is not None:
-            import queue
-            try:
-                res = self._sheets_boot_queue.get_nowait()
-                self._sheets_boot_queue = None
-                vigente = destino_sheets_vigente(res, self.config)
-                marcado = False
-                if vigente and res.get("ok"):
-                    marcado = registrar_sucesso_sync_sheets(
-                        res.get("mes", ""),
-                        self.config,
-                        marcar_mes=bool(res.get("marcar_mes", True)),
-                        destino_id=res.get("destino_id"),
-                        webhook_url=res.get("webhook_url"),
-                    )
-                res["vigente"] = vigente
-                res["marcado"] = marcado
-                resultados = [res]
-            except queue.Empty:
+            if not resultados and self._sheets_boot_queue is not None:
+                import queue
+                try:
+                    res = self._sheets_boot_queue.get_nowait()
+                    self._sheets_boot_queue = None
+                    vigente = destino_sheets_vigente(res, self.config)
+                    marcado = False
+                    if vigente and res.get("ok"):
+                        marcado = registrar_sucesso_sync_sheets(
+                            res.get("mes", ""),
+                            self.config,
+                            marcar_mes=bool(res.get("marcar_mes", True)),
+                            destino_id=res.get("destino_id"),
+                            webhook_url=res.get("webhook_url"),
+                        )
+                    res["vigente"] = vigente
+                    res["marcado"] = marcado
+                    resultados = [res]
+                except queue.Empty:
+                    return
+
+            for res in resultados:
+                if not res.get("vigente", True) or not destino_sheets_vigente(res, self.config):
+                    continue
+                self._deliver_sheets_result(res)
+        except Exception as e:
+            logging.getLogger(__name__).error("Erro no poller de Google Sheets da raiz: %s", e)
+        finally:
+            if self._root_exists() and (
+                tem_sync_sheets_ativo() or self._sheets_boot_queue is not None
+            ):
                 self._sheets_boot_job = self.root.after(200, self._poll_boot_sheets_sync)
-                return
-
-        for res in resultados:
-            if not res.get("vigente", True) or not destino_sheets_vigente(res, self.config):
-                continue
-            mes = res.get("mes", "")
-            if isinstance(self.boot_results, dict):
-                self.boot_results["sheets_sync"] = res
-                self.boot_results.setdefault("sheets_sync_list", []).append(res)
-            elif self.mode == "dashboard":
-                if self.current_app and hasattr(self.current_app, "_apresentar_resultado_sheets"):
-                    self.current_app._apresentar_resultado_sheets(res)
-                else:
-                    from ui.dialogs import mostrar_toast
-                    aba = res.get("mes_aba") or formatar_mes_aba_sheets(mes)
-                    if res.get("ok"):
-                        mostrar_toast(self.root, f"Google Sheets sincronizado ({aba})")
-                    else:
-                        err = res.get("error") or "Erro de conexão"
-                        mostrar_toast(self.root, f"Falha ao sincronizar Google Sheets ({err})")
-
-        if tem_sync_sheets_ativo() or self._sheets_boot_queue is not None:
-            self._sheets_boot_job = self.root.after(200, self._poll_boot_sheets_sync)
         
     def setup_dashboard(self):
         from core.config import TEMAS
@@ -173,12 +259,15 @@ class AppController:
         self.root.attributes("-fullscreen", False)
         self.root.unbind("<Escape>")
         
-        self.current_app = App(self.root, on_switch_mode=lambda: self.switch_mode("kiosk"), config=self.config)
+        self.current_app = App(
+            self.root,
+            on_switch_mode=lambda: self.switch_mode("kiosk"),
+            config=self.config,
+            on_sheets_activity=self.ensure_sheets_poller,
+        )
         
         if not self.boot_completed:
-            # First boot in dashboard
-            self.root.after(500, self._run_dashboard_boot)
-            self.boot_completed = True
+            self._schedule_boot_once()
         else:
             if self.boot_results:
                 # We switched from kiosk to dashboard, show held results
@@ -189,22 +278,35 @@ class AppController:
                 )
 
     def _run_dashboard_boot(self):
+        if not self._root_exists():
+            return
+        self.boot_completed = True
+        self._boot_executed = True
         if self.current_app and hasattr(self.current_app, "_boot_checks"):
             self.current_app._boot_checks()
+        if tem_sync_sheets_ativo():
+            self.ensure_sheets_poller()
         self._schedule_post_boot_tasks()
 
     def _schedule_post_boot_tasks(self):
+        if not self._root_exists():
+            return
         if not self.bolsista_prompted:
             self.bolsista_prompted = True
-            self.root.after(600, self._prompt_bolsista_boot)
+            self._bolsista_job = self.root.after(600, self._prompt_bolsista_boot)
         if not self.ota_check_started:
             self.ota_check_started = True
             iniciar_verificacao_ota_async(
                 self.config,
-                lambda res: self.root.after(0, lambda: self._on_ota_result(res)),
+                lambda res: self.root.after(0, lambda: self._on_ota_result(res))
+                if self._root_exists()
+                else None,
             )
 
     def _prompt_bolsista_boot(self):
+        self._bolsista_job = None
+        if not self._root_exists():
+            return
         from ui.dialogs import popup_selecionar_bolsista
         popup_selecionar_bolsista(self.root, self.config)
         if self.current_app:
@@ -220,6 +322,8 @@ class AppController:
         executar_fluxo_ota_ui(self.root, self.ota_info, self.config)
 
     def _on_ota_result(self, info_ota):
+        if not self._root_exists():
+            return
         if not info_ota or not info_ota.get("disponivel"):
             self.ota_info = None
             return
@@ -237,9 +341,19 @@ class AppController:
         # We process self.boot_results and show toasts via Dashboard
         from ui.dialogs import mostrar_toast
         res = self.boot_results
-        
+        if not res:
+            return
+
+        if "export_result" in res:
+            if res["export_result"]:
+                mostrar_toast(self.root, f"Exportação automática: {res['export_result']}")
+            else:
+                mostrar_toast(self.root, "Erro na exportação automática.")
+
         if res.get("orfaos"):
-            msg = f"{len(res['orfaos'])} registro(s) órfão(s) encerrado(s) silenciosamente. Use Ctrl+Z para reverter."
+            msg = f"{len(res['orfaos'])} registro(s) órfão(s) encerrado(s) automaticamente."
+            if self.current_app and hasattr(self.current_app, "status"):
+                self.current_app.status(msg)
             mostrar_toast(self.root, msg)
             
         for b in res.get("backups", []):
@@ -264,12 +378,15 @@ class AppController:
         elif res.get("sheets_sync"):
             s_res = res["sheets_sync"]
             if s_res.get("vigente", True) and destino_sheets_vigente(s_res, self.config):
-                aba = s_res.get("mes_aba") or formatar_mes_aba_sheets(s_res.get("mes", ""))
-                if s_res.get("ok"):
-                    mostrar_toast(self.root, f"Google Sheets sincronizado ({aba})")
+                if self.current_app and hasattr(self.current_app, "_apresentar_resultado_sheets"):
+                    self.current_app._apresentar_resultado_sheets(s_res)
                 else:
-                    err = s_res.get("error") or "Erro de conexão"
-                    mostrar_toast(self.root, f"Falha ao sincronizar Google Sheets ({err})")
+                    aba = s_res.get("mes_aba") or formatar_mes_aba_sheets(s_res.get("mes", ""))
+                    if s_res.get("ok"):
+                        mostrar_toast(self.root, f"Google Sheets sincronizado ({aba})")
+                    else:
+                        err = s_res.get("error") or "Erro de conexão"
+                        mostrar_toast(self.root, f"Falha ao sincronizar Google Sheets ({err})")
             
         self.boot_results = None
 
