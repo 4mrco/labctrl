@@ -1,7 +1,9 @@
 import argparse
+import logging
 import tkinter as tk
 from core.database import init_db
 from core.services import (
+    ConfigWriteBlockedError,
     configurar_logging,
     load_config,
     save_config,
@@ -51,7 +53,10 @@ class AppController:
         # Save to config so it persists on restart
         if self.config.get("modo_ui") != self.mode:
             self.config["modo_ui"] = self.mode
-            save_config(self.config)
+            try:
+                save_config(self.config)
+            except ConfigWriteBlockedError as e:
+                logging.getLogger(__name__).error("Gravação de modo_ui bloqueada: %s", e)
             
         if self.mode == "kiosk":
             self.setup_kiosk()

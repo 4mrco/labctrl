@@ -5,7 +5,9 @@ import os
 import re
 import shutil
 import glob
+import stat
 import subprocess
+import tempfile
 import csv
 import logging
 import threading
@@ -86,48 +88,273 @@ DEFAULT_CONFIG = {
 }
 
 
+class ConfigWriteBlockedError(OSError):
+    """Impede sobrescrever config.json quando leitura ou preservação do original falhou."""
+
+
+_config_blocked_paths: dict[str, dict] = {}
+_ultimo_diagnostico_config: dict | None = None
+
+
+def resetar_estado_config_runtime() -> None:
+    """Limpa bloqueios e diagnóstico em memória da configuração (útil em testes/reinício)."""
+    global _ultimo_diagnostico_config
+    _config_blocked_paths.clear()
+    _ultimo_diagnostico_config = None
+
+
+def config_escrita_bloqueada(config_path: str | None = None) -> bool:
+    """Retorna True se a gravação no arquivo de configuração estiver bloqueada."""
+    abs_path = os.path.abspath(config_path or CONFIG_FILE)
+    return abs_path in _config_blocked_paths
+
+
+def obter_diagnostico_config() -> dict | None:
+    """Retorna cópia do último diagnóstico sanitizado de leitura/recuperação do config.json."""
+    if _ultimo_diagnostico_config is None:
+        return None
+    return copy.deepcopy(_ultimo_diagnostico_config)
+
+
+def _registrar_diagnostico_config(
+    status: str,
+    reason: str,
+    message: str,
+    *,
+    config_path: str,
+    backup_path: str | None = None,
+    write_blocked: bool = False,
+) -> None:
+    global _ultimo_diagnostico_config
+    _ultimo_diagnostico_config = {
+        "status": status,
+        "reason": reason,
+        "message": message,
+        "config_path": config_path,
+        "backup_path": backup_path,
+        "write_blocked": write_blocked,
+    }
+
+
+def _aplicar_permissao_privada(path: str) -> None:
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+
+
+def _escrever_bytes_atomico(dest_path: str, data: bytes, *, prefix: str) -> None:
+    parent = os.path.dirname(os.path.abspath(dest_path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=parent,
+            prefix=prefix,
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            _aplicar_permissao_privada(tmp_path)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        _aplicar_permissao_privada(tmp_path)
+        os.replace(tmp_path, dest_path)
+        tmp_path = None
+        _aplicar_permissao_privada(dest_path)
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _preservar_config_corrompido(config_path: str, raw_bytes: bytes) -> str:
+    ts = agora().strftime("%Y%m%d_%H%M%S")
+    backup_path = f"{config_path}.corrupt.{ts}"
+    suffix = 1
+    while os.path.exists(backup_path):
+        backup_path = f"{config_path}.corrupt.{ts}_{suffix}"
+        suffix += 1
+    _escrever_bytes_atomico(
+        backup_path,
+        raw_bytes,
+        prefix=f".{os.path.basename(config_path)}.corrupt.",
+    )
+    return backup_path
+
+
 def save_config(cfg: dict) -> None:
-    tmp_file = f"{CONFIG_FILE}.tmp"
-    with open(tmp_file, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_file, CONFIG_FILE)
+    abs_path = os.path.abspath(CONFIG_FILE)
+    blocked = _config_blocked_paths.get(abs_path)
+    if blocked is not None:
+        raise ConfigWriteBlockedError(blocked["message"])
+    payload = json.dumps(cfg, indent=2, ensure_ascii=False).encode("utf-8")
+    _escrever_bytes_atomico(
+        abs_path,
+        payload,
+        prefix=f".{os.path.basename(abs_path)}.",
+    )
 
 
 def load_config() -> dict:
+    abs_path = os.path.abspath(CONFIG_FILE)
     default = copy.deepcopy(DEFAULT_CONFIG)
-    if not os.path.exists(CONFIG_FILE) or os.path.getsize(CONFIG_FILE) == 0:
-        save_config(default)
-        return default
 
     try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-        if not isinstance(cfg, dict):
-            raise ValueError("Config root is not a dictionary")
-    except Exception:
-        save_config(default)
+        with open(abs_path, "rb") as f:
+            raw_bytes = f.read()
+    except FileNotFoundError:
+        _config_blocked_paths.pop(abs_path, None)
+        try:
+            save_config(default)
+            _registrar_diagnostico_config(
+                "created",
+                "missing",
+                "Arquivo config.json ausente; configuração padrão criada.",
+                config_path=abs_path,
+            )
+        except OSError as exc:
+            err_info = exc.strerror or type(exc).__name__
+            msg = f"Não foi possível criar config.json padrão ({err_info})."
+            log.error("%s", msg)
+            _registrar_diagnostico_config(
+                "write_error",
+                "missing",
+                msg,
+                config_path=abs_path,
+            )
         return default
+    except OSError as exc:
+        err_info = exc.strerror or type(exc).__name__
+        msg = (
+            f"Falha ao ler config.json ({err_info}). "
+            "Gravação bloqueada para preservar o arquivo original; "
+            "verifique permissões/disco e reinicie."
+        )
+        _config_blocked_paths[abs_path] = {"reason": "read_error", "message": msg}
+        log.error("%s", msg)
+        _registrar_diagnostico_config(
+            "read_error",
+            "read_error",
+            msg,
+            config_path=abs_path,
+            write_blocked=True,
+        )
+        return default
+
+    cfg = None
+    corrupt_reason: str | None = None
+    corrupt_detail = ""
+
+    if not raw_bytes.strip():
+        corrupt_reason = "empty"
+        corrupt_detail = "arquivo vazio"
+    else:
+        raw_text: str | None = None
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            corrupt_reason = "invalid_encoding"
+            corrupt_detail = "codificação UTF-8 inválida"
+
+        if raw_text is not None:
+            try:
+                cfg = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                corrupt_reason = "invalid_json"
+                corrupt_detail = f"JSON inválido (linha {exc.lineno}, coluna {exc.colno})"
+            else:
+                if not isinstance(cfg, dict):
+                    corrupt_reason = "invalid_root"
+                    corrupt_detail = f"raiz incompatível ({type(cfg).__name__})"
+
+    if corrupt_reason is not None:
+        try:
+            backup_path = _preservar_config_corrompido(abs_path, raw_bytes)
+        except OSError as exc:
+            err_info = exc.strerror or type(exc).__name__
+            msg = (
+                f"config.json corrompido ({corrupt_detail}) e falha ao preservar "
+                f"backup .corrupt ({err_info}). Gravação bloqueada para evitar perda do original."
+            )
+            _config_blocked_paths[abs_path] = {"reason": "preserve_error", "message": msg}
+            log.error("%s", msg)
+            _registrar_diagnostico_config(
+                "preserve_error",
+                corrupt_reason,
+                msg,
+                config_path=abs_path,
+                write_blocked=True,
+            )
+            return default
+
+        _config_blocked_paths.pop(abs_path, None)
+        try:
+            save_config(default)
+            msg = (
+                f"config.json recuperado ({corrupt_detail}); "
+                f"original preservado em {os.path.basename(backup_path)}."
+            )
+            log.error("%s", msg)
+            _registrar_diagnostico_config(
+                "recovered",
+                corrupt_reason,
+                msg,
+                config_path=abs_path,
+                backup_path=backup_path,
+            )
+        except OSError as exc:
+            err_info = exc.strerror or type(exc).__name__
+            msg = (
+                f"Original preservado em {os.path.basename(backup_path)}, "
+                f"mas falhou ao gravar config.json padrão ({err_info})."
+            )
+            log.error("%s", msg)
+            _registrar_diagnostico_config(
+                "write_error",
+                corrupt_reason,
+                msg,
+                config_path=abs_path,
+                backup_path=backup_path,
+            )
+        return default
+
+    _config_blocked_paths.pop(abs_path, None)
+    if os.name == "posix":
+        try:
+            if stat.S_IMODE(os.stat(abs_path).st_mode) & 0o077:
+                os.chmod(abs_path, 0o600)
+        except OSError:
+            pass
+
+    if "backups_diarios" not in cfg or not isinstance(cfg["backups_diarios"], dict):
+        legacy = cfg.get("ultimo_backup", "")
+        legacy_str = legacy.strip() if isinstance(legacy, str) else ""
+        cfg["backups_diarios"] = {"12": legacy_str, "17": legacy_str} if legacy_str else {}
 
     for k, v in DEFAULT_CONFIG.items():
         if k not in cfg:
             cfg[k] = copy.deepcopy(v)
 
-    if "backups_diarios" not in cfg or not isinstance(cfg["backups_diarios"], dict):
-        legacy = cfg.get("ultimo_backup", "")
-        cfg["backups_diarios"] = {"12": legacy, "17": legacy} if legacy else {}
-
     if not isinstance(cfg.get("maquinas_defeito"), dict):
         cfg["maquinas_defeito"] = {}
 
-    if not isinstance(cfg.get("sheets_synced_months"), list):
-        cfg["sheets_synced_months"] = []
+    for list_key in ("sheets_synced_months", "exported_months", "orfaos_sem_saida"):
+        if not isinstance(cfg.get(list_key), list):
+            cfg[list_key] = []
 
     for str_key in ("sheets_webhook_url", "sheets_webhook_token"):
         val = cfg.get(str_key)
         cfg[str_key] = val.strip() if isinstance(val, str) else ""
 
+    _registrar_diagnostico_config(
+        "ok",
+        "ok",
+        "Configuração carregada.",
+        config_path=abs_path,
+    )
     return cfg
 
 
