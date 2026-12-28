@@ -1,3 +1,5 @@
+import copy
+import functools
 import sqlite3
 import logging
 from contextlib import contextmanager
@@ -27,69 +29,137 @@ def safe_query(default_return):
     silently run init_db() to auto-heal the schema, and return a safe default.
     """
     def decorator(func):
+        @functools.wraps(func)
         def wrapper(*args, **kwargs):
             try:
                 return func(*args, **kwargs)
             except sqlite3.OperationalError as e:
                 if "no such table" in str(e).lower():
-                    log.warning(f"Auto-healing DB schema due to error: {e}")
+                    log.error("Auto-healing do esquema SQLite acionado por erro: %s", e)
                     init_db()
-                    return default_return
+                    return copy.deepcopy(default_return)
                 raise
         return wrapper
     return decorator
 
 
+_BASE_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)",
+    """CREATE TABLE IF NOT EXISTS alunos (
+        matricula TEXT PRIMARY KEY,
+        nome      TEXT,
+        tipo      TEXT DEFAULT 'aluno'
+    )""",
+    """CREATE TABLE IF NOT EXISTS registros (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        matricula TEXT,
+        nome      TEXT,
+        data      TEXT,
+        entrada   TEXT,
+        saida     TEXT,
+        maquina   TEXT,
+        bolsista  TEXT,
+        status    TEXT,
+        ignorar   INTEGER DEFAULT 0,
+        exportado INTEGER DEFAULT 0
+    )""",
+    "CREATE TABLE IF NOT EXISTS bolsistas (nome TEXT PRIMARY KEY)",
+    "CREATE INDEX IF NOT EXISTS idx_registros_data ON registros(data)",
+    "CREATE INDEX IF NOT EXISTS idx_registros_matricula ON registros(matricula)",
+)
+
+_REQUIRED_SCHEMA_COLUMNS: dict[str, set[str]] = {
+    "schema_version": {"version"},
+    "alunos": {"matricula", "nome", "tipo"},
+    "registros": {
+        "id",
+        "matricula",
+        "nome",
+        "data",
+        "entrada",
+        "saida",
+        "maquina",
+        "bolsista",
+        "status",
+        "ignorar",
+        "exportado",
+    },
+    "bolsistas": {"nome"},
+}
+
+
+def _obter_colunas_tabela(c, tabela: str) -> set[str]:
+    if tabela not in _REQUIRED_SCHEMA_COLUMNS:
+        raise ValueError(f"Tabela de esquema desconhecida: {tabela!r}")
+    rows = c.execute(f"PRAGMA table_info({tabela})").fetchall()
+    return {row[1] for row in rows}
+
+
+def _validar_pos_condicoes_schema(c) -> None:
+    for tabela, esperadas in _REQUIRED_SCHEMA_COLUMNS.items():
+        atuais = _obter_colunas_tabela(c, tabela)
+        missing = esperadas - atuais
+        if missing:
+            raise sqlite3.OperationalError(
+                f"Pós-condição de esquema não atendida em '{tabela}': "
+                f"colunas ausentes {sorted(missing)}"
+            )
+
+
 def init_db() -> None:
-    with get_conn() as conn:
+    conn = sqlite3.connect(DB_FILE, isolation_level=None)
+    try:
         c = conn.cursor()
-        c.executescript("""
-            CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
-
-            CREATE TABLE IF NOT EXISTS alunos (
-                matricula TEXT PRIMARY KEY,
-                nome      TEXT,
-                tipo      TEXT DEFAULT 'aluno'
-            );
-            CREATE TABLE IF NOT EXISTS registros (
-                id        INTEGER PRIMARY KEY AUTOINCREMENT,
-                matricula TEXT,
-                nome      TEXT,
-                data      TEXT,
-                entrada   TEXT,
-                saida     TEXT,
-                maquina   TEXT,
-                bolsista  TEXT,
-                status    TEXT,
-                ignorar   INTEGER DEFAULT 0,
-                exportado INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS bolsistas (nome TEXT PRIMARY KEY);
-
-            CREATE INDEX IF NOT EXISTS idx_registros_data
-                ON registros(data);
-            CREATE INDEX IF NOT EXISTS idx_registros_matricula
-                ON registros(matricula);
-        """)
+        c.execute("BEGIN IMMEDIATE")
+        for stmt in _BASE_SCHEMA_STATEMENTS:
+            c.execute(stmt)
         _migrar_schema(c)
+        c.execute("COMMIT")
+    except Exception as e:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+        log.error("Erro ao inicializar/migrar banco de dados: %s", e)
+        raise
+    finally:
+        conn.close()
 
 
 def _migrar_schema(c) -> None:
-    row = c.execute("SELECT version FROM schema_version").fetchone()
-    versao_atual = row[0] if row else 0
-    if versao_atual < 2:
-        try:
-            c.execute("ALTER TABLE alunos ADD COLUMN tipo TEXT DEFAULT 'aluno'")
-        except Exception:
-            pass
-    if versao_atual < 3:
-        try:
-            c.execute("ALTER TABLE registros ADD COLUMN exportado INTEGER DEFAULT 0")
-        except Exception:
-            pass
-    if versao_atual < SCHEMA_VERSION:
+    rows = c.execute("SELECT version FROM schema_version").fetchall()
+    versao_atual = rows[0][0] if len(rows) == 1 else 0
+
+    cols_alunos = _obter_colunas_tabela(c, "alunos")
+    if "tipo" not in cols_alunos:
+        c.execute("ALTER TABLE alunos ADD COLUMN tipo TEXT DEFAULT 'aluno'")
+        if "tipo" not in _obter_colunas_tabela(c, "alunos"):
+            raise sqlite3.OperationalError(
+                "Falha ao confirmar coluna 'tipo' em 'alunos' após migração."
+            )
+
+    cols_registros = _obter_colunas_tabela(c, "registros")
+    if "ignorar" not in cols_registros:
+        c.execute("ALTER TABLE registros ADD COLUMN ignorar INTEGER DEFAULT 0")
+        cols_registros = _obter_colunas_tabela(c, "registros")
+        if "ignorar" not in cols_registros:
+            raise sqlite3.OperationalError(
+                "Falha ao confirmar coluna 'ignorar' em 'registros' após migração."
+            )
+
+    if "exportado" not in cols_registros:
+        c.execute("ALTER TABLE registros ADD COLUMN exportado INTEGER DEFAULT 0")
+        if "exportado" not in _obter_colunas_tabela(c, "registros"):
+            raise sqlite3.OperationalError(
+                "Falha ao confirmar coluna 'exportado' em 'registros' após migração."
+            )
+
+    _validar_pos_condicoes_schema(c)
+
+    if len(rows) != 1 or versao_atual < SCHEMA_VERSION:
         c.execute("DELETE FROM schema_version")
-        c.execute("INSERT INTO schema_version VALUES (?)", (SCHEMA_VERSION,))
+        c.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
 
 
 # ── Alunos ──
@@ -104,7 +174,10 @@ def buscar_aluno(matricula: str) -> tuple | None:
 
 def inserir_aluno(matricula: str, nome: str, tipo: str = "aluno") -> None:
     with get_conn() as conn:
-        conn.execute("INSERT INTO alunos VALUES (?,?,?)", (matricula, nome, tipo))
+        conn.execute(
+            "INSERT INTO alunos (matricula, nome, tipo) VALUES (?,?,?)",
+            (matricula, nome, tipo),
+        )
 
 
 @safe_query([])
@@ -422,7 +495,7 @@ def buscar_bolsistas() -> list[str]:
 
 def inserir_bolsista(nome: str) -> None:
     with get_conn() as conn:
-        conn.execute("INSERT OR IGNORE INTO bolsistas VALUES (?)", (nome,))
+        conn.execute("INSERT OR IGNORE INTO bolsistas (nome) VALUES (?)", (nome,))
 
 
 def deletar_bolsista(nome: str) -> None:
