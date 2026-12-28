@@ -20,6 +20,7 @@ from collections import defaultdict, deque
 from datetime import date, datetime, timedelta
 
 from core.config import CONFIG_FILE, EXPORT_DIR, DB_FILE, LOG_FILE, BASE_DIR, VERSAO_ATUAL, NOMES_MESES
+from core.database import ReaberturaBloqueadaError, RestauracaoConflitoError
 
 log = logging.getLogger(__name__)
 
@@ -1078,15 +1079,42 @@ def processar_entrada_com_despejo(
 # SERVIÇO: DESFAZER (UNDO)
 # ─────────────────────────────────────────────
 
+def atualizar_registro_servico(
+    rid: int,
+    nome: str,
+    data: str,
+    entrada: str,
+    saida: str,
+    maquina: str,
+    *,
+    status: str | None = None,
+    data_ref: date | datetime | None = None,
+) -> None:
+    """Atualiza um registro aplicando as travas de reabertura do Lote G4."""
+    db = _get_db()
+    ref_dt = data_ref if data_ref is not None else agora().date()
+    db.atualizar_registro(
+        rid,
+        nome,
+        data,
+        entrada,
+        saida,
+        maquina,
+        status=status,
+        data_ref=ref_dt,
+    )
+
+
 def reverter_acao(acao: dict) -> str:
     """Reverte uma ação na base de dados com base no dict da pilha de undo.
 
     Retorna a mensagem de status a ser exibida pela UI.
-    Lança exceção em caso de falha de banco de dados.
+    Lança exceção em caso de recusa de domínio ou falha de banco de dados.
     Não acessa self, não toca em Tkinter.
     """
     db = _get_db()
     tipo = acao["tipo"]
+    hoje = agora().date()
 
     if tipo == "entrada":
         # desfaz: deleta o registro inserido
@@ -1094,14 +1122,16 @@ def reverter_acao(acao: dict) -> str:
         return f"Entrada de {acao['nome']} desfeita."
 
     elif tipo == "saida":
-        # desfaz: volta status ATIVO, apaga saída
-        db.reabrir_registro(acao["rid"])
+        # desfaz: volta status ATIVO, apaga saída (respeitando trava G4)
+        db.reabrir_registro(acao["rid"], data_ref=hoje)
         return f"Saída de {acao['nome']} desfeita."
 
     elif tipo == "despejo_entrada":
-        db.deletar_registro(acao["rid"])
-        for rid_ant in acao.get("encerrados", []):
-            db.reabrir_registro(rid_ant)
+        db.reverter_despejo_entrada_db(
+            acao["rid"],
+            acao.get("encerrados", []),
+            data_ref=hoje,
+        )
         orfaos_add = acao.get("orfaos_adicionados", [])
         if orfaos_add:
             cfg = load_config()
@@ -1114,15 +1144,23 @@ def reverter_acao(acao: dict) -> str:
         return f"Entrada de {acao['nome']} desfeita e sessão anterior restaurada."
 
     elif tipo == "remocao":
-        # desfaz: recria o registro deletado
-        db.restaurar_registro_db(acao["campos"])
+        # desfaz: recria o registro deletado com todas as 11 colunas originais
+        db.restaurar_registro_db(acao["campos"], data_ref=hoje)
         return f"Remoção de {acao['nome']} desfeita."
 
     elif tipo == "edicao":
-        # desfaz: restaura valores anteriores
+        # desfaz: restaura valores anteriores (preservando status original e trava G4)
         c = acao["antes"]
-        db.atualizar_registro(c["id"], c["nome"], c["data"], c["entrada"],
-                              c["saida"] or "", c["maquina"] or "")
+        db.atualizar_registro(
+            c["id"],
+            c["nome"],
+            c["data"],
+            c["entrada"],
+            c["saida"] or "",
+            c["maquina"] or "",
+            status=c.get("status"),
+            data_ref=hoje,
+        )
         if c.get("matricula"):
             db.atualizar_aluno(c["matricula"], c["nome"])
         return f"Edição de {acao['nome']} desfeita."
@@ -1135,7 +1173,7 @@ def reverter_acao(acao: dict) -> str:
 # ─────────────────────────────────────────────
 
 def remover_registro(rid: int) -> dict:
-    """Busca o registro, apaga-o e retorna o snapshot para a pilha de undo.
+    """Captura as 11 colunas do registro e o apaga atomicamente, retornando snapshot para undo.
 
     Retorna dict pronto para ser passado ao _push_undo() da UI:
       {"tipo": "remocao", "nome": str, "campos": {...}}
@@ -1144,21 +1182,15 @@ def remover_registro(rid: int) -> dict:
     Não acessa self, não abre janelas Tkinter.
     """
     db = _get_db()
-    reg = db.buscar_registro_por_id(rid)
-    if not reg:
+    campos = db.capturar_e_deletar_registro(rid)
+    if not campos:
         raise ValueError(f"Registro {rid} não encontrado.")
 
-    snapshot = {
-        "tipo":  "remocao",
-        "nome":  reg[1],
-        "campos": {
-            "id": reg[0], "nome": reg[1], "matricula": reg[2],
-            "data": reg[3], "entrada": reg[4], "saida": reg[5],
-            "maquina": reg[6], "bolsista": reg[7], "status": reg[8],
-        },
+    return {
+        "tipo": "remocao",
+        "nome": campos["nome"],
+        "campos": campos,
     }
-    db.deletar_registro(rid)
-    return snapshot
 
 
 # ─────────────────────────────────────────────

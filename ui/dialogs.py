@@ -1654,6 +1654,7 @@ def abrir_form_edicao(parent, rid: int, on_success_callback=None):
         campos["Data (DD/MM/AAAA)"].delete(0, tk.END)
         campos["Data (DD/MM/AAAA)"].insert(0, nova_data)
         novo_nome = campos["Nome"].get().strip()
+        from core import services as _services
         try:
             undo_payload = {
                 "tipo": "edicao",
@@ -1661,13 +1662,16 @@ def abrir_form_edicao(parent, rid: int, on_success_callback=None):
                 "antes": {
                     "id": rid, "data": data, "entrada": entrada,
                     "saida": saida, "maquina": maquina, "nome": nome,
-                    "matricula": reg[2],
+                    "matricula": reg[2], "status": reg[8],
                 },
             }
-            atualizar_registro(rid, novo_nome, nova_data, nova_entrada, nova_saida, nova_maquina)
+            _services.atualizar_registro_servico(rid, novo_nome, nova_data, nova_entrada, nova_saida, nova_maquina)
             if reg[2] and novo_nome != nome:
                 atualizar_aluno(reg[2], novo_nome)  # reg[2] is matricula
             status_msg = f"Registro de {novo_nome} atualizado."
+        except _services.ReaberturaBloqueadaError as e:
+            messagebox.showerror("Reabertura bloqueada", str(e), parent=win)
+            return
         except Exception as e:
             log.error("Falha ao atualizar: %s", e)
             if on_success_callback: on_success_callback(None, "Erro ao salvar alterações.", True)

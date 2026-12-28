@@ -9,6 +9,41 @@ from core.config import DB_FILE, SCHEMA_VERSION
 
 log = logging.getLogger(__name__)
 
+
+class ReaberturaBloqueadaError(ValueError):
+    """Indica que uma reabertura violaria as regras de domínio do Lote G4."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        rid: int | None = None,
+        matricula: str | None = None,
+        rid_ativo: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.rid = rid
+        self.matricula = matricula
+        self.rid_ativo = rid_ativo
+
+
+class RestauracaoConflitoError(ValueError):
+    """Indica conflito ao restituir um snapshot de registro (ex.: ID já ocupado)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        rid: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.rid = rid
+
+
 @contextmanager
 def get_conn():
     conn = sqlite3.connect(DB_FILE)
@@ -18,6 +53,26 @@ def get_conn():
     except Exception as e:
         conn.rollback()
         log.error("Erro no banco: %s", e)
+        raise
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _transacao_imediata():
+    conn = sqlite3.connect(DB_FILE, isolation_level=None)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.execute("COMMIT")
+    except Exception as e:
+        if getattr(conn, "in_transaction", True):
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+        if not isinstance(e, (ReaberturaBloqueadaError, RestauracaoConflitoError)):
+            log.error("Erro no banco: %s", e)
         raise
     finally:
         conn.close()
@@ -222,12 +277,123 @@ def finalizar_registro(rid: int, hora_saida: str | None) -> None:
         )
 
 
-def reabrir_registro(rid: int) -> None:
-    with get_conn() as conn:
+def _validar_reabertura_conn(
+    conn,
+    *,
+    rid: int,
+    matricula: str | None,
+    data_str: str | None,
+    ref_dt: date,
+    data_original_str: str | None = None,
+) -> None:
+    if data_original_str is not None:
+        dt_orig = _parse_data_calendario(data_original_str)
+        if dt_orig is None:
+            raise ReaberturaBloqueadaError(
+                "Não é possível reabrir um registro com data inválida.",
+                reason="data_invalida",
+                rid=rid,
+                matricula=matricula,
+            )
+        if dt_orig < ref_dt:
+            raise ReaberturaBloqueadaError(
+                "Não é possível reabrir um registro de dia anterior.",
+                reason="data_anterior",
+                rid=rid,
+                matricula=matricula,
+            )
+
+    dt = _parse_data_calendario(data_str)
+    if dt is None:
+        raise ReaberturaBloqueadaError(
+            "Não é possível reabrir um registro com data inválida.",
+            reason="data_invalida",
+            rid=rid,
+            matricula=matricula,
+        )
+    if dt < ref_dt:
+        raise ReaberturaBloqueadaError(
+            "Não é possível reabrir um registro de dia anterior.",
+            reason="data_anterior",
+            rid=rid,
+            matricula=matricula,
+        )
+
+    mat_norm = matricula.strip() if isinstance(matricula, str) else ""
+    if mat_norm:
+        row_ativo = conn.execute(
+            """SELECT id FROM registros
+               WHERE matricula=? AND status='ATIVO' AND id!=?
+               ORDER BY id DESC LIMIT 1""",
+            (mat_norm, rid),
+        ).fetchone()
+        if row_ativo:
+            raise ReaberturaBloqueadaError(
+                f"Não é possível reabrir: matrícula {mat_norm} já possui uma visita ativa (#{row_ativo[0]}).",
+                reason="ja_ativo",
+                rid=rid,
+                matricula=mat_norm,
+                rid_ativo=row_ativo[0],
+            )
+
+
+def reabrir_registro(rid: int, data_ref: str | date | datetime | None = None) -> None:
+    ref_dt = _coercionar_data_ref(data_ref)
+    with _transacao_imediata() as conn:
+        row = conn.execute(
+            "SELECT id, matricula, data, status FROM registros WHERE id=?",
+            (rid,),
+        ).fetchone()
+        if not row:
+            raise ReaberturaBloqueadaError(
+                f"Registro {rid} não encontrado.",
+                reason="nao_encontrado",
+                rid=rid,
+            )
+        _validar_reabertura_conn(
+            conn,
+            rid=rid,
+            matricula=row[1],
+            data_str=row[2],
+            ref_dt=ref_dt,
+        )
         conn.execute(
             "UPDATE registros SET saida=NULL, status='ATIVO' WHERE id=?",
             (rid,),
         )
+
+
+def reverter_despejo_entrada_db(
+    rid_novo: int,
+    encerrados: list[int],
+    data_ref: str | date | datetime | None = None,
+) -> None:
+    """Reverte em transação SQLite única a entrada do despejo e a reabertura dos ocupantes."""
+    ref_dt = _coercionar_data_ref(data_ref)
+    with _transacao_imediata() as conn:
+        conn.execute("DELETE FROM registros WHERE id=?", (rid_novo,))
+        for rid_ant in encerrados:
+            row = conn.execute(
+                "SELECT id, matricula, data, status FROM registros WHERE id=?",
+                (rid_ant,),
+            ).fetchone()
+            if not row:
+                raise ReaberturaBloqueadaError(
+                    f"Registro {rid_ant} não encontrado para reabertura.",
+                    reason="nao_encontrado",
+                    rid=rid_ant,
+                )
+            _validar_reabertura_conn(
+                conn,
+                rid=rid_ant,
+                matricula=row[1],
+                data_str=row[2],
+                ref_dt=ref_dt,
+            )
+            conn.execute(
+                "UPDATE registros SET saida=NULL, status='ATIVO' WHERE id=?",
+                (rid_ant,),
+            )
 
 
 @safe_query(None)
@@ -252,13 +418,75 @@ def buscar_registro_por_id(rid: int) -> tuple | None:
         ).fetchone()
 
 
-def atualizar_registro(rid: int, nome: str, data: str, entrada: str, saida: str, maquina: str) -> None:
-    status = "FINALIZADO" if saida else "ATIVO"
-    with get_conn() as conn:
+def atualizar_registro(
+    rid: int,
+    nome: str,
+    data: str,
+    entrada: str,
+    saida: str,
+    maquina: str,
+    *,
+    status: str | None = None,
+    data_ref: str | date | datetime | None = None,
+) -> None:
+    nova_saida = saida or None
+    novo_status = (
+        status
+        if status in ("ATIVO", "FINALIZADO")
+        else ("FINALIZADO" if nova_saida else "ATIVO")
+    )
+    ref_dt = _coercionar_data_ref(data_ref)
+    with _transacao_imediata() as conn:
+        row = conn.execute(
+            "SELECT id, matricula, data, status FROM registros WHERE id=?",
+            (rid,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"Registro {rid} não encontrado.")
+        if novo_status == "ATIVO":
+            _validar_reabertura_conn(
+                conn,
+                rid=rid,
+                matricula=row[1],
+                data_str=data,
+                ref_dt=ref_dt,
+                data_original_str=(row[2] if row[3] != "ATIVO" else None),
+            )
         conn.execute(
             "UPDATE registros SET nome=?, data=?, entrada=?, saida=?, maquina=?, status=? WHERE id=?",
-            (nome, data, entrada, saida or None, maquina, status, rid),
+            (nome, data, entrada, nova_saida, maquina, novo_status, rid),
         )
+
+
+def capturar_e_deletar_registro(rid: int) -> dict | None:
+    """Captura as 11 colunas do registro e o remove atomicamente na mesma transação."""
+    with _transacao_imediata() as conn:
+        row = conn.execute(
+            """SELECT id, matricula, nome, data, entrada, saida, maquina,
+                      bolsista, status, ignorar, exportado
+               FROM registros WHERE id=?""",
+            (rid,),
+        ).fetchone()
+        if not row:
+            return None
+        cur = conn.execute("DELETE FROM registros WHERE id=?", (rid,))
+        if cur.rowcount != 1:
+            raise sqlite3.OperationalError(
+                f"Falha ao remover registro #{rid}: {cur.rowcount} linha(s) afetada(s)."
+            )
+        return {
+            "id": row[0],
+            "matricula": row[1],
+            "nome": row[2],
+            "data": row[3],
+            "entrada": row[4],
+            "saida": row[5],
+            "maquina": row[6],
+            "bolsista": row[7],
+            "status": row[8],
+            "ignorar": row[9],
+            "exportado": row[10],
+        }
 
 
 def deletar_registro(rid: int) -> None:
@@ -266,15 +494,61 @@ def deletar_registro(rid: int) -> None:
         conn.execute("DELETE FROM registros WHERE id=?", (rid,))
 
 
-def restaurar_registro_db(campos: dict) -> None:
-    """Recria um registro deletado com os campos originais, incluindo o id original."""
-    with get_conn() as conn:
-        conn.execute(
-            """INSERT INTO registros
-               (id,matricula,nome,data,entrada,saida,maquina,bolsista,status)
-               VALUES (:id,:matricula,:nome,:data,:entrada,:saida,:maquina,:bolsista,:status)""",
-            campos,
+def restaurar_registro_db(campos: dict, data_ref: str | date | datetime | None = None) -> None:
+    """Recria um registro deletado com todas as 11 colunas originais, sem sobrescrever IDs ocupados."""
+    if not isinstance(campos, dict) or campos.get("id") is None:
+        raise RestauracaoConflitoError(
+            "Snapshot inválido para restauração (ID ausente).",
+            reason="snapshot_invalido",
+            rid=None,
         )
+    rid = campos["id"]
+    payload = {
+        "id": rid,
+        "matricula": campos.get("matricula"),
+        "nome": campos.get("nome"),
+        "data": campos.get("data"),
+        "entrada": campos.get("entrada"),
+        "saida": campos.get("saida"),
+        "maquina": campos.get("maquina"),
+        "bolsista": campos.get("bolsista"),
+        "status": campos.get("status"),
+        "ignorar": campos["ignorar"] if "ignorar" in campos else 0,
+        "exportado": campos["exportado"] if "exportado" in campos else 0,
+    }
+    ref_dt = _coercionar_data_ref(data_ref)
+    with _transacao_imediata() as conn:
+        ocupado = conn.execute(
+            "SELECT id FROM registros WHERE id=?",
+            (rid,),
+        ).fetchone()
+        if ocupado:
+            raise RestauracaoConflitoError(
+                f"Não é possível restaurar o registro #{rid}: ID já está ocupado.",
+                reason="id_ocupado",
+                rid=rid,
+            )
+        if payload["status"] == "ATIVO":
+            _validar_reabertura_conn(
+                conn,
+                rid=rid,
+                matricula=payload["matricula"],
+                data_str=payload["data"],
+                ref_dt=ref_dt,
+            )
+        try:
+            conn.execute(
+                """INSERT INTO registros
+                   (id,matricula,nome,data,entrada,saida,maquina,bolsista,status,ignorar,exportado)
+                   VALUES (:id,:matricula,:nome,:data,:entrada,:saida,:maquina,:bolsista,:status,:ignorar,:exportado)""",
+                payload,
+            )
+        except sqlite3.IntegrityError as exc:
+            raise RestauracaoConflitoError(
+                f"Não é possível restaurar o registro #{rid}: ID já está ocupado.",
+                reason="id_ocupado",
+                rid=rid,
+            ) from exc
 
 
 def _parse_data_calendario(valor: str) -> date | None:

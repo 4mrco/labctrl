@@ -31,7 +31,8 @@ from core.services import (
     agora, configurar_logging, formatar_dois_nomes, gerar_id_servidor, iniciar_turno_bolsista,
     load_config, load_layout, normalizar_nome, processar_entrada,
     processar_entrada_com_despejo, registrar_defeito_maquina,
-    resolver_defeito_maquina, reverter_acao, save_config,
+    resolver_defeito_maquina, reverter_acao, ReaberturaBloqueadaError,
+    RestauracaoConflitoError, save_config,
     validar_entrada_nome, verificar_alerta_turno, verificar_e_executar_backups,
     encerrar_ativos_fechamento, disparar_sync_sheets_async,
     registrar_sucesso_sync_sheets, verificar_pendencia_sheets_mes_anterior,
@@ -1106,6 +1107,9 @@ class KioskFrame(tk.Frame):
         try:
             msg = reverter_acao(self._undo_action)
             self.config.update(load_config())
+        except (ReaberturaBloqueadaError, RestauracaoConflitoError) as e:
+            self._flash_feedback(str(e))
+            return "break" if event else None
         except Exception as e:  # noqa: BLE001
             self._flash_feedback(f"Erro ao desfazer: {e}")
             return "break" if event else None

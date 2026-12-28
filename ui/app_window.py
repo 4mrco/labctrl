@@ -86,6 +86,8 @@ from core.services import (
     calcular_estatisticas,
     processar_entrada,
     reverter_acao,
+    ReaberturaBloqueadaError,
+    RestauracaoConflitoError,
     remover_registro as servico_remover_registro,
     executar_backup_diario,
     verificar_e_executar_backups,
@@ -1013,6 +1015,10 @@ class App:
         try:
             msg = reverter_acao(acao)
             self.status(msg)
+        except (ReaberturaBloqueadaError, RestauracaoConflitoError) as e:
+            self.status(str(e), erro=True)
+            if event: return "break"
+            return
         except Exception as e:
             log.error("Falha no undo: %s", e)
             self.status("Erro ao desfazer.", erro=True)
