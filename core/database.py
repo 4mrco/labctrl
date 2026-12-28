@@ -64,6 +64,7 @@ _BASE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         exportado INTEGER DEFAULT 0
     )""",
     "CREATE TABLE IF NOT EXISTS bolsistas (nome TEXT PRIMARY KEY)",
+    "CREATE TABLE IF NOT EXISTS orfaos_avisos_pendentes (matricula TEXT PRIMARY KEY)",
     "CREATE INDEX IF NOT EXISTS idx_registros_data ON registros(data)",
     "CREATE INDEX IF NOT EXISTS idx_registros_matricula ON registros(matricula)",
 )
@@ -85,6 +86,7 @@ _REQUIRED_SCHEMA_COLUMNS: dict[str, set[str]] = {
         "exportado",
     },
     "bolsistas": {"nome"},
+    "orfaos_avisos_pendentes": {"matricula"},
 }
 
 
@@ -359,6 +361,72 @@ def buscar_registros_orfaos(data_ref: str | date | datetime | None = None) -> li
         if dt is not None and dt < ref_dt:
             orfaos.append(r)
     return orfaos
+
+
+def _coercionar_data_ref(data_ref: str | date | datetime | None) -> date:
+    if isinstance(data_ref, datetime):
+        return data_ref.date()
+    if isinstance(data_ref, date):
+        return data_ref
+    if isinstance(data_ref, str):
+        return _parse_data_calendario(data_ref) or datetime.now().date()
+    return datetime.now().date()
+
+
+def encerrar_registros_orfaos_db(data_ref: str | date | datetime | None = None) -> list[dict]:
+    """Encerra atomicamente registros ATIVOS com data válida anterior a data_ref.
+
+    Em transação única, marca ``saida=NULL, status='FINALIZADO'`` e grava matrículas
+    não vazias na outbox ``orfaos_avisos_pendentes`` para entrega resiliente em JSON.
+    """
+    ref_dt = _coercionar_data_ref(data_ref)
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT id, nome, matricula, data, entrada FROM registros
+               WHERE status='ATIVO'"""
+        ).fetchall()
+        orfaos = [
+            r for r in rows
+            if (dt := _parse_data_calendario(r[3])) is not None and dt < ref_dt
+        ]
+        if not orfaos:
+            return []
+        encerrados: list[dict] = []
+        for r in orfaos:
+            rid, nome = r[0], r[1]
+            matricula = r[2] if len(r) > 2 else ""
+            conn.execute(
+                "UPDATE registros SET saida=NULL, status='FINALIZADO' WHERE id=?",
+                (rid,),
+            )
+            if matricula:
+                conn.execute(
+                    "INSERT OR IGNORE INTO orfaos_avisos_pendentes (matricula) VALUES (?)",
+                    (matricula,),
+                )
+            encerrados.append(
+                {"tipo": "saida", "rid": rid, "nome": nome, "matricula": matricula}
+            )
+        return encerrados
+
+
+@safe_query([])
+def buscar_avisos_orfaos_pendentes() -> list[str]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT matricula FROM orfaos_avisos_pendentes ORDER BY matricula"
+        ).fetchall()
+    return [r[0] for r in rows if r[0]]
+
+
+def limpar_avisos_orfaos_pendentes(matriculas: list[str]) -> None:
+    if not matriculas:
+        return
+    with get_conn() as conn:
+        conn.executemany(
+            "DELETE FROM orfaos_avisos_pendentes WHERE matricula=?",
+            [(m,) for m in matriculas if m],
+        )
 
 
 @safe_query(0)

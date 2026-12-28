@@ -175,6 +175,11 @@ class KioskFrame(tk.Frame):
         self._step = 0
         self._pending: dict | None = None     # {"matricula", "nome", "novo", "tipo"}
         self._confirm_target: tuple[int, str] | None = None   # (rid, nome)
+        self._panel_kind: str | None = None
+        self._panel_machine: str | None = None
+        self._panel_occupant_rids: set[int] = set()
+        self._panel_defect_had_occupants: bool = False
+        self._destroyed: bool = False
         self._deadline = 0.0
         self._on_expire = None
         self._clock_job = None
@@ -516,40 +521,71 @@ class KioskFrame(tk.Frame):
 
     # ── Clock ─────────────────────────────────────────────────────────────
 
+    def _reconciliar_painel_pos_virada(self):
+        if self._state != PANEL:
+            return
+        if self._panel_kind == "occupant" and self._panel_machine:
+            machine = self._panel_machine
+            atuais = self._occupants.get(machine, [])
+            if not atuais:
+                self._reset()
+                return
+            rids_atuais = {rid for _, _, rid in atuais}
+            if rids_atuais != self._panel_occupant_rids:
+                self._open_occupant_panel(machine, ignore_debounce=True)
+        elif self._panel_kind == "defect":
+            return
+
     def _tick_clock(self):
-        n = agora()
-        self._lbl_clock.config(text=f"{n.strftime('%H:%M')} • {DIAS[n.weekday()]}")
+        if getattr(self, "_destroyed", False):
+            return
+        try:
+            n = agora()
+            self._lbl_clock.config(text=f"{n.strftime('%H:%M')} • {DIAS[n.weekday()]}")
 
-        if verificar_alerta_turno(self.config, duracao_horas=2):
-            self._turno_blink_on = not self._turno_blink_on
-            if self._turno_blink_on:
-                self._lbl_turno_ind.config(fg=AMBER_ALERT)
-                self._pill_frame.config(highlightbackground=AMBER_ALERT)
+            if verificar_alerta_turno(self.config, duracao_horas=2):
+                self._turno_blink_on = not self._turno_blink_on
+                if self._turno_blink_on:
+                    self._lbl_turno_ind.config(fg=AMBER_ALERT)
+                    self._pill_frame.config(highlightbackground=AMBER_ALERT)
+                else:
+                    self._lbl_turno_ind.config(fg=FIELD)
+                    self._pill_frame.config(highlightbackground=OUTLINE)
             else:
-                self._lbl_turno_ind.config(fg=FIELD)
+                self._turno_blink_on = False
+                self._lbl_turno_ind.config(fg=TXT_SEC)
                 self._pill_frame.config(highlightbackground=OUTLINE)
-        else:
-            self._turno_blink_on = False
-            self._lbl_turno_ind.config(fg=TXT_SEC)
-            self._pill_frame.config(highlightbackground=OUTLINE)
 
-        if not self._clock_initial_tick:
-            orfaos_virada = verificar_virada_dia_orfaos(self.config, n)
-            if orfaos_virada:
-                self._refresh_map()
-                if self._state == PANEL and self._selected_machine not in self._occupants:
-                    self._close_slot(focus_mat=True)
+            if not self._clock_initial_tick:
+                try:
+                    orfaos_virada = verificar_virada_dia_orfaos(self.config, n)
+                    if orfaos_virada:
+                        self._refresh_map()
+                        self._reconciliar_painel_pos_virada()
+                except Exception as e:
+                    log.error("Erro na verificação de virada de dia no Kiosk: %s", e)
 
-            novos_backups = verificar_e_executar_backups(self.config)
-            for slot_key in novos_backups:
-                mostrar_toast(self.winfo_toplevel(), f"Backup das {slot_key}h realizado!")
-            if novos_backups:
-                self._verificar_contingencia_sheets()
-            if tem_sync_sheets_ativo() and self._sheets_poll_job is None:
-                self._sheets_poll_job = self.after(200, self._poll_sheets_sync)
-        self._clock_initial_tick = False
+                try:
+                    novos_backups = verificar_e_executar_backups(self.config)
+                    for slot_key in novos_backups:
+                        mostrar_toast(self.winfo_toplevel(), f"Backup das {slot_key}h realizado!")
+                    if novos_backups:
+                        self._verificar_contingencia_sheets()
+                except Exception as e:
+                    log.error("Erro na verificação de backups no Kiosk: %s", e)
 
-        self._clock_job = self.after(1000, self._tick_clock)
+                if tem_sync_sheets_ativo() and self._sheets_poll_job is None:
+                    self._sheets_poll_job = self.after(200, self._poll_sheets_sync)
+            self._clock_initial_tick = False
+        except Exception as e:
+            log.error("Erro inesperado no _tick_clock do Kiosk: %s", e)
+        finally:
+            if not getattr(self, "_destroyed", False):
+                try:
+                    if self.winfo_exists():
+                        self._clock_job = self.after(1000, self._tick_clock)
+                except (tk.TclError, AttributeError):
+                    pass
 
     def _verificar_contingencia_sheets(self):
         try:
@@ -1279,6 +1315,10 @@ class KioskFrame(tk.Frame):
         )
         btn_cancel.pack(side="left", padx=(8, 0))
 
+        self._panel_kind = "eviction"
+        self._panel_machine = machine
+        self._panel_occupant_rids = {rid for _, _, rid in ocupantes}
+        self._panel_defect_had_occupants = False
         self._show_slot("panel")
         self._set_feedback(f"Selecione o defeito observado em {nome_display}.", "warn")
         self._start_deadline(self._reset, CONFIRM_TIMEOUT_S)
@@ -1301,6 +1341,10 @@ class KioskFrame(tk.Frame):
         texto_defeito = f"{nome_display} — Defeito: {motivo}"
 
         if not from_awaiting:
+            self._panel_kind = "defect"
+            self._panel_machine = label
+            self._panel_occupant_rids = set()
+            self._panel_defect_had_occupants = bool(self._occupants.get(label))
             self._set_state(PANEL)
             self._entry.config(state="readonly")
 
@@ -1346,6 +1390,10 @@ class KioskFrame(tk.Frame):
         )
         btn_cancel.pack(side="left", padx=(8, 0))
 
+        self._panel_kind = "eviction"
+        self._panel_machine = machine
+        self._panel_occupant_rids = {rid for _, _, rid in ocupantes}
+        self._panel_defect_had_occupants = False
         self._show_slot("panel")
         self._set_feedback(texto_defeito, "warn")
         self._start_deadline(cancel_cmd, CONFIRM_TIMEOUT_S)
@@ -1386,6 +1434,10 @@ class KioskFrame(tk.Frame):
             return
         self._stop_deadline()
         self._animate_slot(0)
+        self._panel_kind = None
+        self._panel_machine = None
+        self._panel_occupant_rids = set()
+        self._panel_defect_had_occupants = False
         self._set_state(AWAITING)
         self._entry.config(state="normal")
         self._entry.focus_set()
@@ -1517,6 +1569,10 @@ class KioskFrame(tk.Frame):
         )
         btn_cancel.pack(side="left", padx=(8, 0))
 
+        self._panel_kind = "eviction"
+        self._panel_machine = machine
+        self._panel_occupant_rids = {rid for _, _, rid in ocupantes}
+        self._panel_defect_had_occupants = False
         self._show_slot("panel")
         self._set_feedback(pergunta, "warn")
         self._start_deadline(self._cancel_subpanel_to_awaiting, CONFIRM_TIMEOUT_S)
@@ -1605,8 +1661,8 @@ class KioskFrame(tk.Frame):
 
     # ── Saída por clique na máquina (confirmação inline) ──────────────────
 
-    def _open_occupant_panel(self, label: str):
-        if time.monotonic() - self._last_exit_ts < DEBOUNCE_S:
+    def _open_occupant_panel(self, label: str, ignore_debounce: bool = False):
+        if not ignore_debounce and time.monotonic() - self._last_exit_ts < DEBOUNCE_S:
             return
         
         people = self._occupants.get(label, [])
@@ -1617,6 +1673,10 @@ class KioskFrame(tk.Frame):
             widget.destroy()
 
         self._confirm_target = label
+        self._panel_kind = "occupant"
+        self._panel_machine = label
+        self._panel_occupant_rids = {rid for _, _, rid in people}
+        self._panel_defect_had_occupants = False
         self._set_state(PANEL)
         
         lbl_title = tk.Label(self._panel_inner, text=f"{'Mesa Livre' if label.startswith('ML') else 'PC ' + label}:", 
@@ -1642,6 +1702,10 @@ class KioskFrame(tk.Frame):
         btn_back.pack(side="left", padx=(12, 0))
 
         self._entry.config(state="readonly")
+        self._panel_kind = "eviction"
+        self._panel_machine = machine
+        self._panel_occupant_rids = {rid for _, _, rid in ocupantes}
+        self._panel_defect_had_occupants = False
         self._show_slot("panel")
         self._set_feedback("Selecione uma ação para o ocupante.", "active")
         self._start_deadline(self._reset, CONFIRM_TIMEOUT_S)
@@ -1693,6 +1757,10 @@ class KioskFrame(tk.Frame):
         self._on_expire = None
         self._pending = None
         self._confirm_target = None
+        self._panel_kind = None
+        self._panel_machine = None
+        self._panel_occupant_rids = set()
+        self._panel_defect_had_occupants = False
         self._set_state(IDLE)
         self._entry.config(state="normal")
         self._entry.delete(0, "end")
@@ -1724,6 +1792,7 @@ class KioskFrame(tk.Frame):
         top.destroy()
 
     def destroy(self):
+        self._destroyed = True
         for name in ("_clock_job", "_deadline_job", "_flash_job", "_refresh_job",
                      "_toast_job", "_map_job", "_slot_job", "_focus_job", "_undo_job",
                      "_orphan_warn_job", "_sheets_poll_job"):

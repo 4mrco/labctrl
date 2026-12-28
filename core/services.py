@@ -1165,6 +1165,14 @@ def remover_registro(rid: int) -> dict:
 # ─────────────────────────────────────────────
 
 _ultima_data_observada: date | None = None
+_avisos_orfaos_pendentes_retry: bool = False
+
+
+def resetar_estado_virada_runtime() -> None:
+    """Limpa estado em memória de virada de dia e retentativa de avisos (uso em testes/restart)."""
+    global _ultima_data_observada, _avisos_orfaos_pendentes_retry
+    _ultima_data_observada = None
+    _avisos_orfaos_pendentes_retry = False
 
 
 def inicializar_data_observada(dt: date | datetime | None = None) -> date:
@@ -1185,12 +1193,67 @@ def obter_ultima_data_observada() -> date | None:
     return _ultima_data_observada
 
 
+def sincronizar_avisos_orfaos_pendentes(config: dict) -> bool:
+    """Drena a outbox SQLite ``orfaos_avisos_pendentes`` para ``config['orfaos_sem_saida']``.
+
+    Retorna True quando não há pendências remanescentes (ou após gravar e limpar a outbox).
+    Retorna False se a persistência em JSON falhar, mantendo as matrículas na outbox.
+    """
+    global _avisos_orfaos_pendentes_retry
+    db = _get_db()
+    try:
+        pendentes = db.buscar_avisos_orfaos_pendentes()
+    except Exception as e:
+        log.error("Erro ao consultar outbox de avisos de órfãos: %s", e)
+        _avisos_orfaos_pendentes_retry = True
+        return False
+
+    if not pendentes:
+        _avisos_orfaos_pendentes_retry = False
+        return True
+
+    try:
+        fresh_cfg = load_config()
+    except Exception:
+        fresh_cfg = copy.deepcopy(config) if isinstance(config, dict) else copy.deepcopy(DEFAULT_CONFIG)
+
+    fresh_orfaos = fresh_cfg.get("orfaos_sem_saida", [])
+    if not isinstance(fresh_orfaos, list):
+        fresh_orfaos = []
+
+    for m in pendentes:
+        if m and m not in fresh_orfaos:
+            fresh_orfaos.append(m)
+
+    fresh_cfg["orfaos_sem_saida"] = fresh_orfaos
+    try:
+        save_config(fresh_cfg)
+    except Exception as e:
+        log.error("Falha ao persistir avisos de órfãos em config.json (mantidos na outbox): %s", e)
+        _avisos_orfaos_pendentes_retry = True
+        return False
+
+    if isinstance(config, dict):
+        config.update(fresh_cfg)
+        config["orfaos_sem_saida"] = list(fresh_orfaos)
+
+    try:
+        db.limpar_avisos_orfaos_pendentes(pendentes)
+    except Exception as e:
+        log.error("Falha ao limpar outbox de avisos de órfãos: %s", e)
+        _avisos_orfaos_pendentes_retry = True
+        return False
+
+    _avisos_orfaos_pendentes_retry = False
+    return True
+
+
 def encerrar_orfaos_anteriores(config: dict, data_ref: date | datetime | None = None) -> list[dict]:
     """Encerra registros ATIVOS cuja data válida no calendário seja estritamente anterior a data_ref.
 
-    Grava saída desconhecida (NULL) com status FINALIZADO e adiciona matrículas afetadas
-    em config['orfaos_sem_saida'] sem duplicatas. Sessões sem matrícula também são encerradas
-    sem gerar aviso individual.
+    Grava saída desconhecida (NULL) com status FINALIZADO em transação única SQLite e
+    sincroniza a outbox ``orfaos_avisos_pendentes`` em ``config['orfaos_sem_saida']``.
+    Sessões sem matrícula também são encerradas sem gerar aviso individual.
     """
     db = _get_db()
     if isinstance(data_ref, datetime):
@@ -1200,40 +1263,8 @@ def encerrar_orfaos_anteriores(config: dict, data_ref: date | datetime | None = 
     else:
         ref_dt = agora().date()
 
-    orfaos = db.buscar_registros_orfaos(ref_dt)
-    if not orfaos:
-        return []
-
-    orfaos_sem_saida = config.setdefault("orfaos_sem_saida", [])
-    if not isinstance(orfaos_sem_saida, list):
-        orfaos_sem_saida = []
-        config["orfaos_sem_saida"] = orfaos_sem_saida
-
-    encerrados: list[dict] = []
-    for r in orfaos:
-        rid, nome = r[0], r[1]
-        matricula = r[2] if len(r) > 2 else ""
-        db.finalizar_registro(rid, None)
-        encerrados.append({"tipo": "saida", "rid": rid, "nome": nome, "matricula": matricula})
-        if matricula and matricula not in orfaos_sem_saida:
-            orfaos_sem_saida.append(matricula)
-
-    try:
-        fresh_cfg = load_config()
-    except Exception:
-        fresh_cfg = copy.deepcopy(config) if isinstance(config, dict) else copy.deepcopy(DEFAULT_CONFIG)
-    fresh_orfaos = fresh_cfg.get("orfaos_sem_saida", [])
-    if not isinstance(fresh_orfaos, list):
-        fresh_orfaos = []
-    for m in orfaos_sem_saida:
-        if m and m not in fresh_orfaos:
-            fresh_orfaos.append(m)
-    fresh_cfg["orfaos_sem_saida"] = fresh_orfaos
-    config["orfaos_sem_saida"] = list(fresh_orfaos)
-    save_config(fresh_cfg)
-    if isinstance(config, dict):
-        config.update(fresh_cfg)
-
+    encerrados = db.encerrar_registros_orfaos_db(ref_dt)
+    sincronizar_avisos_orfaos_pendentes(config)
     return encerrados
 
 
@@ -1242,7 +1273,8 @@ def verificar_virada_dia_orfaos(config: dict, now: datetime | date | None = None
 
     - Se ainda não inicializada, define a referência sem encerrar sessões.
     - Se a data observada for menor (ajuste de relógio para trás), atualiza a referência sem encerrar sessões.
-    - Se a data observada avançar, atualiza a referência e encerra sessões ativas com data válida < nova data.
+    - Se a data observada avançar, encerra sessões ativas com data válida < nova data e só então
+      avança a referência (permitindo nova tentativa no próximo tick em caso de falha SQL).
     """
     global _ultima_data_observada
     if isinstance(now, datetime):
@@ -1251,6 +1283,9 @@ def verificar_virada_dia_orfaos(config: dict, now: datetime | date | None = None
         hoje = now
     else:
         hoje = agora().date()
+
+    if _avisos_orfaos_pendentes_retry:
+        sincronizar_avisos_orfaos_pendentes(config)
 
     if _ultima_data_observada is None:
         _ultima_data_observada = hoje
@@ -1263,8 +1298,9 @@ def verificar_virada_dia_orfaos(config: dict, now: datetime | date | None = None
         _ultima_data_observada = hoje
         return []
 
+    encerrados = encerrar_orfaos_anteriores(config, hoje)
     _ultima_data_observada = hoje
-    return encerrar_orfaos_anteriores(config, hoje)
+    return encerrados
 
 
 def run_boot_operations(config: dict) -> dict:

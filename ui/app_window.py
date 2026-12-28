@@ -134,6 +134,10 @@ class App:
         self.root.minsize(820, 400)
         self.config = config if config is not None else load_config()
         self._relogio_initial_tick = True
+        self._destroyed: bool = False
+        _now_init = agora()
+        self._ultimo_mes_observado: str | None = _now_init.strftime("%m/%Y")
+        self._ultima_data_ui = _now_init.date()
 
         # estado de ordenação por coluna
         self._sort_state: dict = {}
@@ -622,8 +626,11 @@ class App:
     # ── Mês formatting ─────────────────────────
 
     def _meses_formatados(self) -> list[str]:
-        """Return months in format 'Junho 2026' for combobox."""
-        raw_meses = buscar_meses()
+        """Return months in format 'Junho 2026' for combobox, sempre incluindo o mês atual."""
+        raw_meses = list(buscar_meses())
+        mes_atual = agora().strftime("%m/%Y")
+        if mes_atual not in raw_meses:
+            raw_meses.insert(0, mes_atual)
         return [f"{NOMES_MESES.get(m[:2], m[:2])} {m[3:]}" for m in raw_meses]
 
     def _parse_mes_combo(self, texto: str) -> str:
@@ -1355,29 +1362,62 @@ class App:
         self._btns_filtro["Ativos"].config(text=f"Ativos ({ativos})")
 
     def _tick_relogio(self):
-        now = agora()
-        self.lbl_clock.config(text=now.strftime("%H:%M"))
+        if getattr(self, "_destroyed", False):
+            return
+        try:
+            now = agora()
+            self.lbl_clock.config(text=now.strftime("%H:%M"))
 
-        if not self._relogio_initial_tick:
-            orfaos_virada = verificar_virada_dia_orfaos(self.config, now)
-            if orfaos_virada:
-                for r in orfaos_virada:
-                    self._push_undo(r)
-                self._atualizar_lista()
-                self._atualizar_dashboard()
-                self.status(f"{len(orfaos_virada)} registro(s) órfão(s) encerrado(s) automaticamente.")
-                mostrar_toast(self.root, f"{len(orfaos_virada)} registro(s) órfão(s) encerrado(s). Use Ctrl+Z para reverter.")
+            if not self._relogio_initial_tick:
+                orfaos_virada = []
+                try:
+                    orfaos_virada = verificar_virada_dia_orfaos(self.config, now)
+                except Exception as e:
+                    log.error("Erro na verificação de virada de dia no Dashboard: %s", e)
 
-            novos_backups = verificar_e_executar_backups(self.config)
-            for slot_key in novos_backups:
-                mostrar_toast(self.root, f"Backup das {slot_key}h realizado!")
-            if novos_backups:
-                self._verificar_contingencia_sheets()
-            if tem_sync_sheets_ativo() and self._sheets_poll_job is None:
-                self._agendar_poll_sheets()
-        self._relogio_initial_tick = False
+                mes_atual = now.strftime("%m/%Y")
+                data_atual = now.date()
+                mes_mudou = mes_atual != getattr(self, "_ultimo_mes_observado", None)
+                dia_mudou = data_atual != getattr(self, "_ultima_data_ui", None)
 
-        self._relogio_job = self.root.after(1000, self._tick_relogio)
+                if mes_mudou:
+                    self._ultimo_mes_observado = mes_atual
+                    self._ultima_data_ui = data_atual
+                    try:
+                        self._rebuild_abas()
+                    except Exception as e:
+                        log.error("Erro ao reconstruir abas na virada de mês: %s", e)
+                elif dia_mudou or orfaos_virada:
+                    self._ultima_data_ui = data_atual
+                    self._atualizar_lista()
+                    self._atualizar_dashboard()
+
+                if orfaos_virada:
+                    msg = f"{len(orfaos_virada)} registro(s) órfão(s) encerrado(s) automaticamente."
+                    self.status(msg)
+                    mostrar_toast(self.root, msg)
+
+                try:
+                    novos_backups = verificar_e_executar_backups(self.config)
+                    for slot_key in novos_backups:
+                        mostrar_toast(self.root, f"Backup das {slot_key}h realizado!")
+                    if novos_backups:
+                        self._verificar_contingencia_sheets()
+                except Exception as e:
+                    log.error("Erro na verificação de backups no Dashboard: %s", e)
+
+                if tem_sync_sheets_ativo() and self._sheets_poll_job is None:
+                    self._agendar_poll_sheets()
+            self._relogio_initial_tick = False
+        except Exception as e:
+            log.error("Erro inesperado no _tick_relogio do Dashboard: %s", e)
+        finally:
+            if not getattr(self, "_destroyed", False):
+                try:
+                    if self.root.winfo_exists():
+                        self._relogio_job = self.root.after(1000, self._tick_relogio)
+                except (tk.TclError, AttributeError):
+                    pass
 
     # ── Tema ─────────────────────────────────
 
@@ -1580,6 +1620,7 @@ class App:
         except Exception as e:
             log.error("Erro ao fechar aplicação: %s", e)
 
+        self._destroyed = True
         if getattr(self, "_status_job", None):
             self.root.after_cancel(self._status_job)
         if getattr(self, "_relogio_job", None):
@@ -1606,11 +1647,10 @@ class App:
             self._iniciar_recuperacao_sheets_auto()
             
         if res.get("orfaos"):
-            for r in res["orfaos"]:
-                self._push_undo(r)
             self._atualizar_lista()
-            self.status(f"{len(res['orfaos'])} registro(s) órfão(s) encerrado(s) automaticamente.")
-            mostrar_toast(self.root, f"{len(res['orfaos'])} registro(s) órfão(s) encerrado(s). Use Ctrl+Z para reverter.")
+            msg = f"{len(res['orfaos'])} registro(s) órfão(s) encerrado(s) automaticamente."
+            self.status(msg)
+            mostrar_toast(self.root, msg)
             
         # Backups
         for b in res.get("backups", []):
@@ -1854,6 +1894,7 @@ class App:
 
 
     def destroy(self):
+        self._destroyed = True
         for job_attr in [
             "_status_job", "_relogio_job", "_from_dialog_job",
             "_novidades_job", "_sheets_poll_job",
