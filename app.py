@@ -95,6 +95,23 @@ class AppController:
         ):
             self._sheets_boot_job = self.root.after(200, self._poll_boot_sheets_sync)
 
+    def _formatar_toast_sheets(self, res: dict) -> str:
+        from core.sheets import sanitizar_erro_sheets
+
+        aba = res.get("mes_aba")
+        if not aba:
+            try:
+                aba = formatar_mes_aba_sheets(res.get("mes", ""))
+            except Exception:
+                aba = str(res.get("mes") or "").strip()
+        if res.get("ok") is True:
+            return f"Google Sheets sincronizado ({aba})"
+        if res.get("persist_error"):
+            return f"Google Sheets confirmado ({aba}), mas falhou ao salvar marcação local."
+        token = str(self.config.get("sheets_webhook_token") or "").strip()
+        err = sanitizar_erro_sheets(res.get("error") or "Erro de conexão", token)
+        return f"Falha ao sincronizar Google Sheets ({err})"
+
     def _deliver_sheets_result(self, res: dict):
         if (
             self.mode == "dashboard"
@@ -105,12 +122,7 @@ class AppController:
                 self.current_app._apresentar_resultado_sheets(res)
             else:
                 from ui.dialogs import mostrar_toast
-                aba = res.get("mes_aba") or formatar_mes_aba_sheets(res.get("mes", ""))
-                if res.get("ok"):
-                    mostrar_toast(self.root, f"Google Sheets sincronizado ({aba})")
-                else:
-                    err = res.get("error") or "Erro de conexão"
-                    mostrar_toast(self.root, f"Falha ao sincronizar Google Sheets ({err})")
+                mostrar_toast(self.root, self._formatar_toast_sheets(res))
         else:
             if not isinstance(self.boot_results, dict):
                 self.boot_results = {}
@@ -218,7 +230,7 @@ class AppController:
                     self._sheets_boot_queue = None
                     vigente = destino_sheets_vigente(res, self.config)
                     marcado = False
-                    if vigente and res.get("ok"):
+                    if vigente and res.get("ok") is True and res.get("remote_confirmed", True) is True:
                         marcado = registrar_sucesso_sync_sheets(
                             res.get("mes", ""),
                             self.config,
@@ -369,24 +381,14 @@ class AppController:
                 if self.current_app and hasattr(self.current_app, "_apresentar_resultado_sheets"):
                     self.current_app._apresentar_resultado_sheets(s_res)
                 else:
-                    aba = s_res.get("mes_aba") or formatar_mes_aba_sheets(s_res.get("mes", ""))
-                    if s_res.get("ok"):
-                        mostrar_toast(self.root, f"Google Sheets sincronizado ({aba})")
-                    else:
-                        err = s_res.get("error") or "Erro de conexão"
-                        mostrar_toast(self.root, f"Falha ao sincronizar Google Sheets ({err})")
+                    mostrar_toast(self.root, self._formatar_toast_sheets(s_res))
         elif res.get("sheets_sync"):
             s_res = res["sheets_sync"]
             if s_res.get("vigente", True) and destino_sheets_vigente(s_res, self.config):
                 if self.current_app and hasattr(self.current_app, "_apresentar_resultado_sheets"):
                     self.current_app._apresentar_resultado_sheets(s_res)
                 else:
-                    aba = s_res.get("mes_aba") or formatar_mes_aba_sheets(s_res.get("mes", ""))
-                    if s_res.get("ok"):
-                        mostrar_toast(self.root, f"Google Sheets sincronizado ({aba})")
-                    else:
-                        err = s_res.get("error") or "Erro de conexão"
-                        mostrar_toast(self.root, f"Falha ao sincronizar Google Sheets ({err})")
+                    mostrar_toast(self.root, self._formatar_toast_sheets(s_res))
             
         self.boot_results = None
 

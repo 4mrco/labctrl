@@ -1674,19 +1674,33 @@ class App:
             self._sheets_poll_job = self.root.after(200, self._poll_sheets_sync)
 
     def _apresentar_resultado_sheets(self, res: dict):
+        from core.sheets import sanitizar_erro_sheets
+
         if not res.get("vigente", True) or not destino_sheets_vigente(res, self.config):
             return
         mes = res.get("mes", "")
-        mes_aba = res.get("mes_aba") or formatar_mes_aba_sheets(mes)
-        if res.get("ok"):
+        mes_aba = res.get("mes_aba")
+        if not mes_aba:
+            try:
+                mes_aba = formatar_mes_aba_sheets(mes)
+            except Exception:
+                mes_aba = str(mes or "").strip()
+        if res.get("ok") is True:
             if res.get("marcado"):
                 msg = f"Google Sheets sincronizado ({mes_aba})"
             else:
                 msg = f"Google Sheets atualizado ({mes_aba})"
             self.status(msg)
             mostrar_toast(self.root, msg)
+        elif res.get("persist_error"):
+            msg = (
+                f"Google Sheets confirmado ({mes_aba}), mas falhou ao salvar marcação local."
+            )
+            self.status(msg, erro=True)
+            mostrar_toast(self.root, msg)
         else:
-            err = res.get("error") or "Erro de conexão"
+            token = str(self.config.get("sheets_webhook_token") or "").strip()
+            err = sanitizar_erro_sheets(res.get("error") or "Erro de conexão", token)
             msg = f"Falha ao sincronizar Google Sheets ({err})"
             self.status(msg, erro=True)
             mostrar_toast(self.root, msg)
@@ -1710,15 +1724,24 @@ class App:
         manual: bool = False,
     ):
         """Enfileira sincronização assíncrona com o Google Sheets e monitora via after(200)."""
+        from core.sheets import sanitizar_erro_sheets
+
         self.status("Sincronizando com Google Sheets...")
         try:
-            enfileirar_envio_sheets(
+            enfileirou = enfileirar_envio_sheets(
                 mes, dados, self.config, marcar_mes=marcar_mes, manual=manual
             )
         except Exception as e:
-            log.error("Erro ao iniciar sincronização Google Sheets (%s): %s", mes, e)
+            token = str(self.config.get("sheets_webhook_token") or "").strip()
+            err = sanitizar_erro_sheets(e, token)
+            log.error("Erro ao iniciar sincronização Google Sheets (%s): %s", mes, err)
             self.status("Erro ao sincronizar com Google Sheets.", erro=True)
             mostrar_toast(self.root, "Falha ao sincronizar Google Sheets.")
+            return
+
+        if not enfileirou and not tem_sync_sheets_ativo():
+            self.status("Google Sheets não configurado ou URL inválida.", erro=True)
+            mostrar_toast(self.root, "Google Sheets não configurado ou URL inválida.")
             return
 
         self._agendar_poll_sheets()

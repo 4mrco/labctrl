@@ -1631,24 +1631,37 @@ def destino_sheets_vigente(
         dest_id = res_ou_destino.get("destino_id")
         w_url = res_ou_destino.get("webhook_url")
         if dest_id is not None:
-            return dest_id == dest_atual
+            if dest_id != dest_atual:
+                return False
+            if w_url is not None and str(w_url).strip() != dest_atual[1]:
+                return False
+            return True
         if w_url is not None:
             return str(w_url).strip() == dest_atual[1]
-        return True
+        return False
     if isinstance(res_ou_destino, tuple) and len(res_ou_destino) == 2:
         return res_ou_destino == dest_atual
     if isinstance(res_ou_destino, str):
         return res_ou_destino.strip() == dest_atual[1]
-    return True
+    return False
 
 
 def sheets_configurado(config: dict) -> bool:
-    """Retorna True se URL HTTPS e Token do Google Sheets estiverem preenchidos."""
+    """Retorna True se URL oficial do Apps Script e Token do Google Sheets estiverem preenchidos."""
+    from core.sheets import url_webhook_sheets_valida
+
     if not isinstance(config, dict):
         return False
     url = str(config.get("sheets_webhook_url") or "").strip()
     token = str(config.get("sheets_webhook_token") or "").strip()
-    return bool(url.startswith("https://") and token)
+    return bool(url_webhook_sheets_valida(url) and token)
+
+
+def _formatar_mes_aba_seguro(mes: str) -> str:
+    try:
+        return formatar_mes_aba_sheets(mes)
+    except Exception:
+        return (mes or "").strip()
 
 
 def formatar_mes_aba_sheets(mes: str) -> str:
@@ -1689,6 +1702,8 @@ def formatar_mes_aba_sheets(mes: str) -> str:
 def salvar_credenciais_sheets(config: dict, url: str, token: str) -> None:
     """Persiste atomicamente a URL e o Token do Google Sheets em config.json.
 
+    - Permite limpar ambos os campos para desativar (preservando sheets_synced_months).
+    - Se preenchidos, exige URL oficial do Apps Script (urlparse) e token não vazio.
     - Se uma nova URL não vazia for informada (diferente da URL salva anteriormente,
       inclusive quando antes estava vazia/desativada), limpa sheets_synced_months = []
       na mesma escrita atômica de config.json e avança a identidade de destino em memória.
@@ -1696,9 +1711,19 @@ def salvar_credenciais_sheets(config: dict, url: str, token: str) -> None:
       sheets_synced_months.
     - Aplica a mudança em memória somente após o sucesso de save_config().
     """
+    from core.sheets import validar_url_webhook_sheets
+
     global _sheets_dest_epoch, _sheets_last_known_url
     url_clean = (url or "").strip()
     token_clean = (token or "").strip()
+    if url_clean or token_clean:
+        url_ok, url_res = validar_url_webhook_sheets(url_clean)
+        if not url_ok:
+            raise ValueError(url_res)
+        if not token_clean:
+            raise ValueError("Token do webhook não informado.")
+        url_clean = url_res
+
     try:
         fresh_cfg = load_config()
     except Exception:
@@ -1758,8 +1783,9 @@ def registrar_sucesso_sync_sheets(
 
     try:
         fresh_cfg = load_config()
-    except Exception:
-        fresh_cfg = copy.deepcopy(config) if isinstance(config, dict) else copy.deepcopy(DEFAULT_CONFIG)
+    except Exception as e:
+        log.error("Falha ao recarregar config antes de marcar Sheets (%s): %s", mes_clean, e)
+        return False
 
     if destino_id is not None or webhook_url is not None:
         if not sheets_configurado(fresh_cfg):
@@ -1814,8 +1840,17 @@ def disparar_sync_sheets_async(
     timeout: int = 10,
     opener=None,
 ):
-    """Prepara a matriz normalizada de 7 colunas e dispara o worker assíncrono do Sheets."""
-    from core.sheets import montar_matriz_sheets, iniciar_sync_sheets_async
+    """Prepara a matriz normalizada de 7 colunas e dispara o worker assíncrono do Sheets.
+
+    Em caso de erro antes do início da thread, retorna uma fila já populada com um
+    único resultado terminal sanitizado.
+    """
+    import queue as _q
+    from core.sheets import (
+        iniciar_sync_sheets_async,
+        montar_matriz_sheets,
+        sanitizar_erro_sheets,
+    )
 
     url = str(config.get("sheets_webhook_url") or "").strip()
     token = str(config.get("sheets_webhook_token") or "").strip()
@@ -1823,20 +1858,41 @@ def disparar_sync_sheets_async(
         destino_id = obter_identidade_destino_sheets(config)
     ym = parse_mes_ano(mes)
     mes_canon = f"{ym[1]:02d}/{ym[0]:04d}" if ym is not None else (mes or "").strip()
-    mes_aba = formatar_mes_aba_sheets(mes_canon)
-    dados_norm = normalizar_linhas_export(dados)
-    rows = montar_matriz_sheets(dados_norm)
-    return iniciar_sync_sheets_async(
-        webhook_url=url,
-        token=token,
-        mes_aba=mes_aba,
-        rows=rows,
-        mes_ref=mes_canon,
-        marcar_mes=marcar_mes,
-        destino_id=destino_id,
-        timeout=timeout,
-        opener=opener,
-    )
+    mes_aba_safe = _formatar_mes_aba_seguro(mes_canon)
+    try:
+        mes_aba = formatar_mes_aba_sheets(mes_canon)
+        mes_aba_safe = mes_aba
+        dados_norm = normalizar_linhas_export(dados)
+        rows = montar_matriz_sheets(dados_norm)
+        return iniciar_sync_sheets_async(
+            webhook_url=url,
+            token=token,
+            mes_aba=mes_aba,
+            rows=rows,
+            mes_ref=mes_canon,
+            marcar_mes=marcar_mes,
+            destino_id=destino_id,
+            timeout=timeout,
+            opener=opener,
+        )
+    except Exception as e:
+        err = sanitizar_erro_sheets(e, token)
+        log.error("Falha ao preparar sincronização Google Sheets (%s): %s", mes_canon, err)
+        q_err: _q.Queue = _q.Queue()
+        q_err.put(
+            {
+                "ok": False,
+                "remote_confirmed": False,
+                "error_kind": "local_error",
+                "mes": mes_canon,
+                "mes_aba": mes_aba_safe,
+                "error": err,
+                "marcar_mes": bool(marcar_mes),
+                "webhook_url": url,
+                "destino_id": destino_id,
+            }
+        )
+        return q_err
 
 
 def listar_meses_pendentes_sheets(config: dict, max_meses_atras: int = 2) -> list[str]:
@@ -1914,13 +1970,18 @@ def enfileirar_envio_sheets(
     opener=None,
 ) -> bool:
     """Enfileira um envio mensal para o destino vigente evitando envios concorrentes duplicados
-    para o mesmo mês e mesmo destino. Retorna True se um novo worker foi disparado.
+    para o mesmo mês e mesmo destino. Retorna True se um novo worker (ou evento terminal
+    de erro pré-início) foi registrado.
     """
+    from core.sheets import sanitizar_erro_sheets
+
     if not sheets_configurado(config):
         return False
     ym = parse_mes_ano(mes)
     mes_canon = f"{ym[1]:02d}/{ym[0]:04d}" if ym is not None else (mes or "").strip()
+    mes_aba = _formatar_mes_aba_seguro(mes_canon)
     destino_id = obter_identidade_destino_sheets(config)
+    token = str(config.get("sheets_webhook_token") or "").strip()
 
     for job in _SHEETS_ACTIVE_JOBS:
         if job["mes"] == mes_canon and job["destino_id"] == destino_id:
@@ -1928,20 +1989,45 @@ def enfileirar_envio_sheets(
                 job["manual"] = True
             return False
 
-    q = disparar_sync_sheets_async(
-        mes_canon,
-        dados,
-        config,
-        marcar_mes=marcar_mes,
-        destino_id=destino_id,
-        timeout=timeout,
-        opener=opener,
-    )
+    try:
+        q = disparar_sync_sheets_async(
+            mes_canon,
+            dados,
+            config,
+            marcar_mes=marcar_mes,
+            destino_id=destino_id,
+            timeout=timeout,
+            opener=opener,
+        )
+    except Exception as e:
+        err = sanitizar_erro_sheets(e, token)
+        log.error("Erro pré-início ao enfileirar Google Sheets (%s): %s", mes_canon, err)
+        _SHEETS_COMPLETED_EVENTS.append(
+            {
+                "ok": False,
+                "remote_confirmed": False,
+                "persist_error": False,
+                "marcado": False,
+                "vigente": True,
+                "error_kind": "local_error",
+                "outcome": "local_error",
+                "mes": mes_canon,
+                "mes_aba": mes_aba,
+                "error": err,
+                "marcar_mes": bool(marcar_mes),
+                "webhook_url": destino_id[1],
+                "destino_id": destino_id,
+                "manual": bool(manual),
+                "auto_cycle": bool(auto_cycle),
+            }
+        )
+        return True
+
     _SHEETS_ACTIVE_JOBS.append(
         {
             "queue": q,
             "mes": mes_canon,
-            "mes_aba": formatar_mes_aba_sheets(mes_canon),
+            "mes_aba": mes_aba,
             "marcar_mes": bool(marcar_mes),
             "manual": bool(manual),
             "auto_cycle": bool(auto_cycle),
@@ -1954,6 +2040,8 @@ def enfileirar_envio_sheets(
 
 def _avancar_ciclo_auto_sheets(config: dict) -> None:
     """Dispara o próximo mês pendente da fila automática caso nenhum envio automático esteja em voo."""
+    from core.sheets import sanitizar_erro_sheets
+
     dest_id = _SHEETS_AUTO_CYCLE.get("destino_id")
     if dest_id is None:
         return
@@ -1972,6 +2060,7 @@ def _avancar_ciclo_auto_sheets(config: dict) -> None:
         for s in (synced_raw if isinstance(synced_raw, list) else [])
         if (ym := parse_mes_ano(str(s))) is not None
     }
+    token = str(config.get("sheets_webhook_token") or "").strip()
 
     db = _get_db()
     while _SHEETS_AUTO_CYCLE["queue"]:
@@ -1985,6 +2074,7 @@ def _avancar_ciclo_auto_sheets(config: dict) -> None:
             continue
 
         _SHEETS_AUTO_CYCLE["attempted"].add(mes)
+        mes_aba_safe = _formatar_mes_aba_seguro(mes)
         try:
             with db.get_conn() as conn:
                 conn.execute("SELECT 1 FROM registros LIMIT 1").fetchone()
@@ -1994,8 +2084,12 @@ def _avancar_ciclo_auto_sheets(config: dict) -> None:
             _SHEETS_COMPLETED_EVENTS.append(
                 {
                     "ok": False,
+                    "remote_confirmed": False,
+                    "persist_error": False,
+                    "error_kind": "local_error",
+                    "outcome": "local_error",
                     "mes": mes,
-                    "mes_aba": formatar_mes_aba_sheets(mes),
+                    "mes_aba": mes_aba_safe,
                     "error": "Erro ao ler banco de dados",
                     "marcar_mes": True,
                     "webhook_url": dest_id[1],
@@ -2022,15 +2116,22 @@ def _avancar_ciclo_auto_sheets(config: dict) -> None:
                 timeout=_SHEETS_AUTO_CYCLE.get("timeout", 10),
                 opener=_SHEETS_AUTO_CYCLE.get("opener"),
             )
-            return
+            if any(j.get("auto_cycle") and j["destino_id"] == dest_id for j in _SHEETS_ACTIVE_JOBS):
+                return
+            continue
         except Exception as e:
-            log.error("Erro ao disparar sincronização automática do mês %s: %s", mes, e)
+            err = sanitizar_erro_sheets(e, token)
+            log.error("Erro ao disparar sincronização automática do mês %s: %s", mes, err)
             _SHEETS_COMPLETED_EVENTS.append(
                 {
                     "ok": False,
+                    "remote_confirmed": False,
+                    "persist_error": False,
+                    "error_kind": "local_error",
+                    "outcome": "local_error",
                     "mes": mes,
-                    "mes_aba": formatar_mes_aba_sheets(mes),
-                    "error": str(e) or "Erro ao iniciar sincronização",
+                    "mes_aba": mes_aba_safe,
+                    "error": err or "Erro ao iniciar sincronização",
                     "marcar_mes": True,
                     "webhook_url": dest_id[1],
                     "destino_id": dest_id,
@@ -2096,10 +2197,16 @@ def processar_fila_sheets(config: dict) -> list[dict]:
     persistindo marcações individuais e avançando a fila cronológica automática.
     """
     import queue as _q
+    from core.sheets import sanitizar_erro_sheets
+
+    token_atual = str(config.get("sheets_webhook_token") or "").strip() if isinstance(config, dict) else ""
 
     concluidos: list[dict] = []
     if _SHEETS_COMPLETED_EVENTS:
-        concluidos.extend(_SHEETS_COMPLETED_EVENTS)
+        for ev in _SHEETS_COMPLETED_EVENTS:
+            if isinstance(ev, dict) and ev.get("error"):
+                ev["error"] = sanitizar_erro_sheets(ev["error"], token_atual)
+            concluidos.append(ev)
         _SHEETS_COMPLETED_EVENTS.clear()
 
     restantes: list[dict] = []
@@ -2112,12 +2219,32 @@ def processar_fila_sheets(config: dict) -> list[dict]:
             restantes.append(job)
             continue
 
+        if not isinstance(res, dict):
+            res = {
+                "ok": False,
+                "remote_confirmed": False,
+                "error_kind": "local_error",
+                "mes": job.get("mes", ""),
+                "mes_aba": job.get("mes_aba", ""),
+                "marcar_mes": bool(job.get("marcar_mes", True)),
+                "webhook_url": job.get("webhook_url", ""),
+                "destino_id": job.get("destino_id"),
+                "error": "Resultado inválido retornado pelo worker.",
+            }
+        else:
+            res = dict(res)
+            if res.get("error"):
+                res["error"] = sanitizar_erro_sheets(res["error"], token_atual)
+
         vigente = destino_sheets_vigente(res, config)
         marcado = False
         persist_error = False
+        ok_strict = res.get("ok") is True
+        remote_confirmed = bool(ok_strict and res.get("remote_confirmed", True) is True)
+        outcome = "stale_destination"
 
         if vigente:
-            if res.get("ok"):
+            if remote_confirmed:
                 deve_marcar = bool(res.get("marcar_mes", True))
                 ym = parse_mes_ano(res.get("mes", ""))
                 now = agora()
@@ -2130,10 +2257,27 @@ def processar_fila_sheets(config: dict) -> list[dict]:
                     webhook_url=res.get("webhook_url"),
                 )
                 if deve_marcar and eh_fechado and not marcado:
-                    persist_error = True
-                    res["ok"] = False
-                    res["error"] = "Falha ao salvar marcação no config.json"
-            if job.get("auto_cycle"):
+                    if not destino_sheets_vigente(res, config):
+                        vigente = False
+                        outcome = "stale_destination"
+                        remote_confirmed = True
+                    else:
+                        persist_error = True
+                        res["ok"] = False
+                        res["error"] = (
+                            "Envio confirmado no Google Sheets, mas falhou ao salvar "
+                            "marcação local em config.json."
+                        )
+                        outcome = "local_save_failed"
+                else:
+                    res["ok"] = True
+                    outcome = "synced" if marcado else "updated"
+            else:
+                res["ok"] = False
+                remote_confirmed = False
+                outcome = str(res.get("error_kind") or "transport_error")
+
+            if job.get("auto_cycle") and vigente:
                 precisa_avancar_auto = True
         else:
             if _SHEETS_AUTO_CYCLE.get("destino_id") == job.get("destino_id"):
@@ -2142,6 +2286,8 @@ def processar_fila_sheets(config: dict) -> list[dict]:
         res["vigente"] = vigente
         res["marcado"] = marcado
         res["persist_error"] = persist_error
+        res["remote_confirmed"] = remote_confirmed
+        res["outcome"] = outcome
         res["manual"] = bool(job.get("manual", False))
         res["auto_cycle"] = bool(job.get("auto_cycle", False))
         concluidos.append(res)
@@ -2151,7 +2297,10 @@ def processar_fila_sheets(config: dict) -> list[dict]:
     if precisa_avancar_auto or (_SHEETS_AUTO_CYCLE["queue"] and not any(j.get("auto_cycle") for j in _SHEETS_ACTIVE_JOBS)):
         _avancar_ciclo_auto_sheets(config)
         if _SHEETS_COMPLETED_EVENTS:
-            concluidos.extend(_SHEETS_COMPLETED_EVENTS)
+            for ev in _SHEETS_COMPLETED_EVENTS:
+                if isinstance(ev, dict) and ev.get("error"):
+                    ev["error"] = sanitizar_erro_sheets(ev["error"], token_atual)
+                concluidos.append(ev)
             _SHEETS_COMPLETED_EVENTS.clear()
 
     return concluidos

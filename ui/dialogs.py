@@ -1775,7 +1775,11 @@ def abrir_configuracao_sheets(
     """Abre janela modal dedicada para configurar URL e Token do Google Sheets."""
     import queue
     from core.services import salvar_credenciais_sheets
-    from core.sheets import testar_conexao_sheets
+    from core.sheets import (
+        iniciar_ping_sheets_async,
+        sanitizar_erro_sheets,
+        validar_url_webhook_sheets,
+    )
 
     t = TEMAS["default"]
     bg, fg, field, select = t["bg"], t["fg"], t["field"], t["select"]
@@ -1956,6 +1960,7 @@ def abrir_configuracao_sheets(
     lbl_feedback = tk.Label(
         body, text="", bg=bg, fg="#B5BAC1",
         font=("Segoe UI", 9, "bold"), anchor="w",
+        wraplength=470, justify="left",
     )
     lbl_feedback.pack(fill="x", pady=(2, 4))
 
@@ -1969,6 +1974,7 @@ def abrir_configuracao_sheets(
             except Exception:
                 pass
             poll_state["job"] = None
+        poll_state["queue"] = None
 
     def _resolver_token_para_url(url_val: str) -> str:
         """Retorna o token aplicável à URL informada.
@@ -1987,27 +1993,39 @@ def abrir_configuracao_sheets(
         _cancel_poll()
         url_val = _get_url_value()
         token_val = _resolver_token_para_url(url_val)
-        if not url_val or not url_val.startswith("https://") or not token_val:
+        url_ok, url_err = validar_url_webhook_sheets(url_val)
+        if not url_ok or not token_val:
+            msg_erro = url_err if not url_ok else "Token não informado para esta URL."
             lbl_feedback.configure(
-                text="Falha: URL inacessível ou token incorreto",
+                text=f"Falha: {msg_erro}",
                 fg="#E05A47",
             )
             return
 
         lbl_feedback.configure(text="Testando...", fg="#F0A500")
         btn_testar.configure(state="disabled")
-        q: queue.Queue = queue.Queue()
-        poll_state["queue"] = q
         par_testado = (url_val, token_val)
 
-        def _worker():
-            res = testar_conexao_sheets(url_val, token_val, timeout=6, opener=opener)
-            q.put(res)
+        try:
+            q = iniciar_ping_sheets_async(url_val, token_val, timeout=6, opener=opener)
+        except Exception as e:
+            poll_state["queue"] = None
+            btn_testar.configure(state="normal")
+            err = sanitizar_erro_sheets(e, token_val)
+            lbl_feedback.configure(
+                text=f"Falha: {err or 'erro ao iniciar teste de conexão'}",
+                fg="#E05A47",
+            )
+            return
 
-        threading.Thread(target=_worker, daemon=True).start()
+        poll_state["queue"] = q
 
         def _poll():
-            if not win.winfo_exists() or poll_state["queue"] is not q:
+            try:
+                existe = bool(win.winfo_exists())
+            except tk.TclError:
+                return
+            if not existe or poll_state["queue"] is not q:
                 return
             try:
                 res = q.get_nowait()
@@ -2015,18 +2033,30 @@ def abrir_configuracao_sheets(
                 poll_state["job"] = win.after(150, _poll)
                 return
             poll_state["job"] = None
+            poll_state["queue"] = None
             btn_testar.configure(state="normal")
             par_atual = (_get_url_value(), _resolver_token_para_url(_get_url_value()))
             if par_atual != par_testado:
+                if lbl_feedback.cget("text") == "Testando...":
+                    lbl_feedback.configure(text="")
                 return
-            if res.get("ok"):
+            if isinstance(res, dict) and res.get("ok") is True and res.get("ping") is True:
                 lbl_feedback.configure(
                     text="Conexão estabelecida com sucesso!",
                     fg="#4EC97B",
                 )
             else:
+                err_raw = (
+                    res.get("error")
+                    if isinstance(res, dict)
+                    else "URL inacessível ou token incorreto"
+                )
+                err_msg = sanitizar_erro_sheets(
+                    err_raw or "URL inacessível ou token incorreto",
+                    token_val,
+                )
                 lbl_feedback.configure(
-                    text="Falha: URL inacessível ou token incorreto",
+                    text=f"Falha: {err_msg}",
                     fg="#E05A47",
                 )
 
@@ -2036,19 +2066,30 @@ def abrir_configuracao_sheets(
         url_val = _get_url_value()
         token_val = _resolver_token_para_url(url_val)
 
-        # Permite limpar ambos os campos para desativar, ou exige URL https:// + token válido para a URL
-        if (url_val or token_val) and (not url_val.startswith("https://") or not token_val):
-            lbl_feedback.configure(
-                text="Preencha uma URL HTTPS válida e o Token.",
-                fg="#E05A47",
-            )
-            return
+        # Permite limpar ambos os campos para desativar, ou exige URL oficial + token válido
+        if url_val or token_val:
+            url_ok, url_err = validar_url_webhook_sheets(url_val)
+            if not url_ok or not token_val:
+                msg_erro = url_err if not url_ok else "Informe o Token correspondente à URL."
+                lbl_feedback.configure(
+                    text=msg_erro,
+                    fg="#E05A47",
+                )
+                return
 
         _cancel_poll()
         try:
             salvar_credenciais_sheets(config, url_val, token_val)
+        except ValueError as e:
+            err = sanitizar_erro_sheets(e, token_val)
+            lbl_feedback.configure(
+                text=err or "Configuração inválida.",
+                fg="#E05A47",
+            )
+            return
         except Exception as e:
-            log.error("Falha ao salvar configuração do Google Sheets: %s", e)
+            err = sanitizar_erro_sheets(e, token_val)
+            log.error("Falha ao salvar configuração do Google Sheets: %s", err)
             lbl_feedback.configure(
                 text="Erro ao salvar configuração.",
                 fg="#E05A47",
@@ -2070,6 +2111,7 @@ def abrir_configuracao_sheets(
         win.destroy()
 
     win.protocol("WM_DELETE_WINDOW", _fechar)
+    win.bind("<Destroy>", lambda e: _cancel_poll() if e.widget is win else None, add="+")
 
     # Barra inferior de botões
     bottom = tk.Frame(win, bg=bg)

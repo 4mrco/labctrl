@@ -430,7 +430,7 @@ class TestBatchE1Boot(unittest.TestCase):
             ctrl.config = services.load_config()
 
             def fake_opener(req, timeout=10):
-                return _FakeHttpResponse({"ok": True, "rows_written": 1})
+                return _FakeHttpResponse({"ok": True, "mes": "Novembro 2026", "rows_written": 1})
 
             services.iniciar_ciclo_recuperacao_sheets(ctrl.config, opener=fake_opener)
             # Aguarda o worker daemon enfileirar o evento concluído.
