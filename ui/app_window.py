@@ -1032,6 +1032,9 @@ class App:
                 self.config["ultimo_backup"] = agora().strftime("%Y-%m-%d")
                 lbl_backup.config(text=f"Último backup: {self.config.get('ultimo_backup')}")
                 mostrar_toast(self.root, msg)
+            except FileNotFoundError as e:
+                log.error("Origem ausente ao forçar backup: %s", e)
+                mostrar_toast(self.root, "Banco de dados não encontrado para backup.")
             except Exception as e:
                 log.error("Falha ao forçar backup: %s", e)
                 mostrar_toast(self.root, "Erro ao gerar backup.")

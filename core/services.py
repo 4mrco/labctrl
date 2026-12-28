@@ -627,29 +627,185 @@ def calcular_estatisticas(dados: list[tuple]) -> dict:
 # ─────────────────────────────────────────────
 
 DEFAULT_BACKUP_SLOTS = [(12, "12"), (17, "17")]
+_MANAGED_BACKUP_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{4}(_\d{2})?$")
+_ultimo_status_backup: dict | None = None
 
-def executar_backup_diario(db_path=None, max_backups=5) -> str:
-    """Creates a timestamped backup directory using SQLite online backup and keeps only max_backups."""
+
+def resetar_estado_backup_runtime() -> None:
+    """Limpa o último status em memória das rotinas de backup (útil para testes/reinício)."""
+    global _ultimo_status_backup
+    _ultimo_status_backup = None
+
+
+def obter_ultimo_status_backup() -> dict | None:
+    """Retorna cópia do último status estruturado de backup/manutenção/marcador."""
+    if _ultimo_status_backup is None:
+        return None
+    return copy.deepcopy(_ultimo_status_backup)
+
+
+def _registrar_status_backup(
+    *,
+    copia_concluida: bool,
+    backup_dir: str | None = None,
+    backup_db: str | None = None,
+    folder_name: str | None = None,
+    rotacao_pendente: bool = False,
+    rotacao_erro: str | None = None,
+    marcador_pendente: bool = False,
+    marcador_erro: str | None = None,
+    origem_ausente: bool = False,
+    erro: str | None = None,
+    slots_marcados: list[str] | None = None,
+    slots_pendentes: list[str] | None = None,
+) -> None:
+    global _ultimo_status_backup
+    _ultimo_status_backup = {
+        "copia_concluida": bool(copia_concluida),
+        "backup_dir": backup_dir,
+        "backup_db": backup_db,
+        "folder_name": folder_name,
+        "rotacao_pendente": bool(rotacao_pendente),
+        "rotacao_erro": rotacao_erro,
+        "marcador_pendente": bool(marcador_pendente),
+        "marcador_erro": marcador_erro,
+        "origem_ausente": bool(origem_ausente),
+        "erro": erro,
+        "slots_marcados": list(slots_marcados) if slots_marcados else [],
+        "slots_pendentes": list(slots_pendentes) if slots_pendentes else [],
+    }
+
+
+def _eh_diretorio_backup_gerido(backup_dir: str, entry: str) -> bool:
+    """Identifica exclusivamente cópias geridas pelo app (nome no regex e apenas lab.db dentro)."""
+    if not _MANAGED_BACKUP_DIR_RE.fullmatch(entry):
+        return False
+    full = os.path.join(backup_dir, entry)
+    if not os.path.isdir(full) or os.path.islink(full):
+        return False
+    try:
+        itens = os.listdir(full)
+    except OSError:
+        return False
+    if itens != ["lab.db"]:
+        return False
+    db_file = os.path.join(full, "lab.db")
+    return os.path.isfile(db_file) and not os.path.islink(db_file)
+
+
+def _listar_backups_geridos(backup_dir: str) -> list[str]:
+    """Lista diretórios geridos ordenados do mais antigo ao mais novo por (mtime, nome)."""
+    candidatos: list[str] = []
+    for entry in os.listdir(backup_dir):
+        if _eh_diretorio_backup_gerido(backup_dir, entry):
+            candidatos.append(os.path.join(backup_dir, entry))
+    return sorted(candidatos, key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
+
+
+def _existe_backup_gerido_para_slot(backup_dir: str, today_str: str, min_hour: int) -> str | None:
+    """Retorna o backup gerido válido mais recente do dia que atenda hora >= min_hour, ou None."""
+    prefixo = f"{today_str}_"
+    try:
+        backups = _listar_backups_geridos(backup_dir)
+    except OSError:
+        return None
+    for path in reversed(backups):
+        nome = os.path.basename(path)
+        if not nome.startswith(prefixo):
+            continue
+        try:
+            hora = int(nome[11:13])
+        except ValueError:
+            continue
+        if hora < min_hour:
+            continue
+        db_file = os.path.join(path, "lab.db")
+        try:
+            if os.path.getsize(db_file) > 0:
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def _reservar_diretorio_backup(backup_dir: str, now: datetime) -> tuple[str, str]:
+    """Reserva atomicamente uma pasta de backup única, desambiguando colisões por segundo/sufixo."""
+    base = now.strftime("%Y-%m-%d_%H%M")
+    candidatos = [base, f"{base}_{now.second:02d}"]
+    for seq in range(1, 100):
+        if seq != now.second:
+            candidatos.append(f"{base}_{seq:02d}")
+    for nome in candidatos:
+        caminho = os.path.join(backup_dir, nome)
+        try:
+            os.mkdir(caminho)
+            return caminho, nome
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"Não foi possível reservar pasta única de backup para {base}.")
+
+
+def _rotacionar_backups_geridos(
+    backup_dir: str,
+    max_backups: int,
+    *,
+    preservar: str | None = None,
+) -> tuple[bool, str | None]:
+    """Aplica Keep N apenas sobre backups geridos; nunca propaga falha para invalidar cópia pronta."""
+    try:
+        backups = _listar_backups_geridos(backup_dir)
+    except OSError as e:
+        log.error("Falha ao listar backups para rotação: %s", e)
+        return True, str(e)
+
+    excesso = len(backups) - max_backups
+    if excesso <= 0:
+        return False, None
+
+    preservar_abs = os.path.abspath(preservar) if preservar and max_backups >= 1 else None
+    rotacao_pendente = False
+    erros: list[str] = []
+    removidos = 0
+
+    for path in backups:
+        if removidos >= excesso:
+            break
+        if preservar_abs and os.path.abspath(path) == preservar_abs:
+            continue
+        try:
+            shutil.rmtree(path)
+            removidos += 1
+        except OSError as e:
+            rotacao_pendente = True
+            erros.append(str(e))
+            log.error("Falha ao remover backup antigo '%s' na rotação: %s", path, e)
+
+    return rotacao_pendente, ("; ".join(erros) if erros else None)
+
+
+def executar_backup_diario(db_path=None, max_backups=5, *, atualizar_config: bool = True) -> str:
+    """Creates a timestamped backup directory using SQLite online backup and keeps only max_backups
+    managed backups without deleting operator directories or failing a ready copy on maintenance errors.
+    """
     if db_path is None:
         db_path = DB_FILE
-        
+
     backup_dir = os.path.join(BASE_DIR, "backups")
-    os.makedirs(backup_dir, exist_ok=True)
-    
     now = agora()
     today_str = now.strftime("%Y-%m-%d")
-    timestamp_str = now.strftime("%Y-%m-%d_%H%M")
-    
-    if not os.path.exists(db_path):
-        raise FileNotFoundError(f"Banco de dados não encontrado para backup: {db_path}")
 
-    # Create specific backup folder
-    specific_backup_dir = os.path.join(backup_dir, timestamp_str)
-    os.makedirs(specific_backup_dir, exist_ok=True)
-    
+    if not os.path.isfile(db_path):
+        msg = f"Banco de dados não encontrado para backup: {db_path}"
+        log.error("%s", msg)
+        _registrar_status_backup(copia_concluida=False, origem_ausente=True, erro=msg)
+        raise FileNotFoundError(msg)
+
+    os.makedirs(backup_dir, exist_ok=True)
+    specific_backup_dir, folder_name = _reservar_diretorio_backup(backup_dir, now)
+
     dest_db = os.path.join(specific_backup_dir, "lab.db")
     tmp_dest_db = os.path.join(specific_backup_dir, "lab.db.tmp")
-    
+
     src_conn = None
     dst_conn = None
     try:
@@ -660,7 +816,7 @@ def executar_backup_diario(db_path=None, max_backups=5) -> str:
         dst_conn = None
         src_conn.close()
         src_conn = None
-        
+
         os.replace(tmp_dest_db, dest_db)
     except Exception as e:
         log.error("Falha ao criar backup do banco de dados: %s", e)
@@ -683,64 +839,145 @@ def executar_backup_diario(db_path=None, max_backups=5) -> str:
             os.rmdir(specific_backup_dir)
         except OSError:
             pass
+        _registrar_status_backup(copia_concluida=False, erro=str(e))
         raise
-        
-    # Rotate backups (directories only - retention behavior preserved as deferred)
-    all_dirs = [os.path.join(backup_dir, d) for d in os.listdir(backup_dir)]
-    backups = sorted([d for d in all_dirs if os.path.isdir(d)], key=os.path.getmtime)
-    
-    while len(backups) > max_backups:
-        shutil.rmtree(backups.pop(0))
-        
-    # Update config
-    cfg = load_config()
-    cfg["ultimo_backup"] = today_str
-    save_config(cfg)
-    
-    return f"Backup realizado com sucesso: {timestamp_str}"
+
+    rotacao_pendente, rotacao_erro = _rotacionar_backups_geridos(
+        backup_dir,
+        max_backups=max_backups,
+        preservar=specific_backup_dir,
+    )
+
+    marcador_pendente = False
+    marcador_erro = None
+    if atualizar_config:
+        try:
+            cfg = load_config()
+            cfg["ultimo_backup"] = today_str
+            save_config(cfg)
+        except Exception as e:
+            marcador_pendente = True
+            marcador_erro = str(e)
+            log.error("Backup concluído (%s), mas falhou ao atualizar config.json: %s", folder_name, e)
+
+    _registrar_status_backup(
+        copia_concluida=True,
+        backup_dir=specific_backup_dir,
+        backup_db=dest_db,
+        folder_name=folder_name,
+        rotacao_pendente=rotacao_pendente,
+        rotacao_erro=rotacao_erro,
+        marcador_pendente=marcador_pendente,
+        marcador_erro=marcador_erro,
+    )
+
+    if rotacao_pendente or marcador_pendente:
+        return f"Backup realizado ({folder_name}), com pendência de manutenção/configuração."
+    return f"Backup realizado com sucesso: {folder_name}"
+
 
 def verificar_e_executar_backups(config: dict) -> list[str]:
     """Checks scheduled daily backup slots (12h, 17h) and executes due backups.
-    
-    Returns a list of successfully executed slot keys (e.g. ['12'], ['17'], or []).
-    Ensures each slot is executed at most once per day and handles save failures safely.
+
+    A single late backup after 17h marks both '12' and '17' for the day.
+    Returns a list of newly executed & persisted slot keys (e.g. ['12'], ['12', '17'], or []).
+    Avoids duplicate copies across ticks/restarts when only marker or rotation failed.
     """
     now = agora()
     today_str = now.strftime("%Y-%m-%d")
-    slots = config.get("backups_diarios", {})
-    if not isinstance(slots, dict):
-        slots = {}
+    backup_dir = os.path.join(BASE_DIR, "backups")
 
-    executados = []
-    for slot_hour, slot_key in DEFAULT_BACKUP_SLOTS:
-        if now.hour >= slot_hour and slots.get(slot_key) != today_str:
-            try:
-                executar_backup_diario()
-                slots[slot_key] = today_str
-                executados.append(slot_key)
-            except Exception as e:
-                log.error("Falha ao executar backup automático do slot %sh: %s", slot_key, e)
+    if "backups_diarios" not in config or not isinstance(config.get("backups_diarios"), dict):
+        legacy = config.get("ultimo_backup", "")
+        legacy_str = legacy.strip() if isinstance(legacy, str) else ""
+        slots = {"12": legacy_str, "17": legacy_str} if legacy_str else {}
+    else:
+        slots = dict(config["backups_diarios"])
 
-    if executados:
+    due = [
+        (slot_hour, slot_key)
+        for slot_hour, slot_key in DEFAULT_BACKUP_SLOTS
+        if now.hour >= slot_hour and slots.get(slot_key) != today_str
+    ]
+    if not due:
+        return []
+
+    due_keys = [slot_key for _, slot_key in due]
+    min_hour_needed = max(slot_hour for slot_hour, _ in due)
+    existing_dir = (
+        _existe_backup_gerido_para_slot(backup_dir, today_str, min_hour_needed)
+        if os.path.isdir(backup_dir)
+        else None
+    )
+
+    if existing_dir is None:
         try:
-            fresh_cfg = load_config()
-        except Exception:
-            fresh_cfg = dict(config)
-        fresh_slots = fresh_cfg.setdefault("backups_diarios", {})
-        fresh_slots.update(slots)
-        fresh_cfg["ultimo_backup"] = today_str
-        config.update(fresh_cfg)
-        try:
-            save_config(fresh_cfg)
+            executar_backup_diario(atualizar_config=False)
         except Exception as e:
-            log.error("Falha ao salvar configuração após backups automáticos: %s", e)
-            for s in executados:
-                slots.pop(s, None)
-                fresh_slots.pop(s, None)
-            config["backups_diarios"] = slots
+            log.error("Falha ao executar backup automático dos slots %s: %s", due_keys, e)
             return []
+        status_copy = obter_ultimo_status_backup() or {}
+        backup_dir_path = status_copy.get("backup_dir")
+        backup_db_path = status_copy.get("backup_db")
+        folder_name = status_copy.get("folder_name")
+        rotacao_pendente = bool(status_copy.get("rotacao_pendente"))
+        rotacao_erro = status_copy.get("rotacao_erro")
+        criou_nova_copia = True
+    else:
+        criou_nova_copia = False
+        rotacao_pendente, rotacao_erro = _rotacionar_backups_geridos(
+            backup_dir,
+            max_backups=5,
+            preservar=existing_dir,
+        )
+        backup_dir_path = existing_dir
+        backup_db_path = os.path.join(existing_dir, "lab.db")
+        folder_name = os.path.basename(existing_dir)
 
-    return executados
+    try:
+        fresh_cfg = load_config()
+    except Exception:
+        fresh_cfg = copy.deepcopy(config)
+    fresh_slots = fresh_cfg.get("backups_diarios")
+    if not isinstance(fresh_slots, dict):
+        fresh_slots = {}
+        fresh_cfg["backups_diarios"] = fresh_slots
+    fresh_slots.update(slots)
+    for k in due_keys:
+        fresh_slots[k] = today_str
+    fresh_cfg["ultimo_backup"] = today_str
+
+    try:
+        save_config(fresh_cfg)
+    except Exception as e:
+        log.error("Falha ao salvar configuração após backups automáticos: %s", e)
+        _registrar_status_backup(
+            copia_concluida=True,
+            backup_dir=backup_dir_path,
+            backup_db=backup_db_path,
+            folder_name=folder_name,
+            rotacao_pendente=rotacao_pendente,
+            rotacao_erro=rotacao_erro,
+            marcador_pendente=True,
+            marcador_erro=str(e),
+            slots_marcados=[],
+            slots_pendentes=list(due_keys),
+        )
+        return []
+
+    config.update(fresh_cfg)
+    _registrar_status_backup(
+        copia_concluida=True,
+        backup_dir=backup_dir_path,
+        backup_db=backup_db_path,
+        folder_name=folder_name,
+        rotacao_pendente=rotacao_pendente,
+        rotacao_erro=rotacao_erro,
+        marcador_pendente=False,
+        slots_marcados=list(due_keys),
+        slots_pendentes=[],
+    )
+    return due_keys if criou_nova_copia else []
 
 def abrir_diretorio_so(caminho_relativo: str):
     """Opens a directory in the host OS file explorer."""
