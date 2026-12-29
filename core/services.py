@@ -20,7 +20,12 @@ from collections import defaultdict, deque
 from datetime import date, datetime, timedelta
 
 from core.config import CONFIG_FILE, EXPORT_DIR, DB_FILE, LOG_FILE, BASE_DIR, VERSAO_ATUAL, NOMES_MESES
-from core.database import ReaberturaBloqueadaError, RestauracaoConflitoError
+from core.database import (
+    ReaberturaBloqueadaError,
+    RestauracaoConflitoError,
+    SaidaLoteInvalidaError,
+    UndoObsoletoError,
+)
 
 log = logging.getLogger(__name__)
 
@@ -1127,6 +1132,25 @@ def atualizar_registro_servico(
     )
 
 
+def registrar_saida_lote(rids: list[int], hora_saida: str | None = None) -> dict:
+    """Valida e finaliza um lote de visitas em transação SQLite única.
+
+    Só constrói as entradas individuais de undo após o commit bem-sucedido.
+    """
+    db = _get_db()
+    hora = hora_saida if hora_saida is not None else agora().strftime("%H:%M")
+    encerrados = db.finalizar_registros_lote(rids, hora)
+    undo_entries = [
+        {"tipo": "saida", "rid": item["rid"], "nome": item["nome"]}
+        for item in encerrados
+    ]
+    return {
+        "hora": hora,
+        "encerrados": encerrados,
+        "undo_entries": undo_entries,
+    }
+
+
 def reverter_acao(acao: dict) -> str:
     """Reverte uma ação na base de dados com base no dict da pilha de undo.
 
@@ -1139,8 +1163,8 @@ def reverter_acao(acao: dict) -> str:
     hoje = agora().date()
 
     if tipo == "entrada":
-        # desfaz: deleta o registro inserido
-        db.deletar_registro(acao["rid"])
+        # desfaz: remove atomicamente a entrada ainda ativa
+        db.reverter_entrada_db(acao["rid"])
         return f"Entrada de {acao['nome']} desfeita."
 
     elif tipo == "saida":
@@ -1166,20 +1190,8 @@ def reverter_acao(acao: dict) -> str:
         return f"Remoção de {acao['nome']} desfeita."
 
     elif tipo == "edicao":
-        # desfaz: restaura valores anteriores (preservando status original e trava G4)
-        c = acao["antes"]
-        db.atualizar_registro(
-            c["id"],
-            c["nome"],
-            c["data"],
-            c["entrada"],
-            c["saida"] or "",
-            c["maquina"] or "",
-            status=c.get("status"),
-            data_ref=hoje,
-        )
-        if c.get("matricula"):
-            db.atualizar_aluno(c["matricula"], c["nome"])
+        # desfaz: restaura valores anteriores em transação única (preservando status e trava G4)
+        db.reverter_edicao_db(acao["antes"], data_ref=hoje)
         return f"Edição de {acao['nome']} desfeita."
 
     raise ValueError(f"Tipo de undo desconhecido: {tipo!r}")

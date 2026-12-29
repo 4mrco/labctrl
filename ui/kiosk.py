@@ -32,7 +32,7 @@ from core.services import (
     load_config, load_layout, normalizar_nome, processar_entrada,
     processar_entrada_com_despejo, registrar_defeito_maquina,
     resolver_defeito_maquina, reverter_acao, ReaberturaBloqueadaError,
-    RestauracaoConflitoError, save_config,
+    RestauracaoConflitoError, UndoObsoletoError, save_config,
     validar_entrada_nome, verificar_alerta_turno, verificar_e_executar_backups,
     encerrar_ativos_fechamento, disparar_sync_sheets_async,
     registrar_sucesso_sync_sheets, verificar_pendencia_sheets_mes_anterior,
@@ -1109,7 +1109,7 @@ class KioskFrame(tk.Frame):
             from core.services import config_escrita_bloqueada
             if not config_escrita_bloqueada():
                 self.config.update(load_config())
-        except (ReaberturaBloqueadaError, RestauracaoConflitoError) as e:
+        except (ReaberturaBloqueadaError, RestauracaoConflitoError, UndoObsoletoError) as e:
             self._flash_feedback(str(e))
             return "break" if event else None
         except Exception as e:  # noqa: BLE001
@@ -1726,10 +1726,6 @@ class KioskFrame(tk.Frame):
         btn_back.pack(side="left", padx=(12, 0))
 
         self._entry.config(state="readonly")
-        self._panel_kind = "eviction"
-        self._panel_machine = machine
-        self._panel_occupant_rids = {rid for _, _, rid in ocupantes}
-        self._panel_defect_had_occupants = False
         self._show_slot("panel")
         self._set_feedback("Selecione uma ação para o ocupante.", "active")
         self._start_deadline(self._reset, CONFIRM_TIMEOUT_S)

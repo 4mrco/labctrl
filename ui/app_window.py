@@ -85,9 +85,12 @@ from core.services import (
     gerar_id_servidor,
     calcular_estatisticas,
     processar_entrada,
+    registrar_saida_lote,
     reverter_acao,
     ReaberturaBloqueadaError,
     RestauracaoConflitoError,
+    SaidaLoteInvalidaError,
+    UndoObsoletoError,
     remover_registro as servico_remover_registro,
     executar_backup_diario,
     verificar_e_executar_backups,
@@ -832,28 +835,24 @@ class App:
         self._registrar_saida_batch([(rid, reg[1], None)])
 
     def _registrar_saida_batch(self, reg_items: list):
-        """Register exit for multiple records atomically."""
-        undo_entries = []
-        success = True
+        """Register exit for multiple records in a single SQLite transaction."""
+        if not reg_items:
+            return
 
-        for rid, nome, item in reg_items:
-            try:
-                finalizar_registro(rid, agora().strftime("%H:%M"))
-                undo_entries.append({"tipo": "saida", "rid": rid, "nome": nome})
-            except Exception as e:
-                log.error("Falha ao registrar saída de %s: %s", nome, e)
-                success = False
-                break
-
-        if success:
-            # Atomically save all undo entries
-            for entry in undo_entries:
-                self._push_undo(entry)
-            self.status(f"Saída de {len(reg_items)} aluno(s) registrada(s).")
-            self._show_toast(f"Saída de {len(reg_items)} aluno(s) registrada(s).", cor="#4a5a78")
-        else:
-            # Rollback on error
+        rids = [item[0] for item in reg_items]
+        try:
+            res = registrar_saida_lote(rids)
+        except SaidaLoteInvalidaError as e:
+            self.status(str(e), erro=True)
+        except Exception as e:
+            log.error("Falha ao registrar saída em lote: %s", e)
             self.status("Erro ao registrar saída.", erro=True)
+        else:
+            for entry in res["undo_entries"]:
+                self._push_undo(entry)
+            total = len(res["encerrados"])
+            self.status(f"Saída de {total} aluno(s) registrada(s).")
+            self._show_toast(f"Saída de {total} aluno(s) registrada(s).", cor="#4a5a78")
 
         # Always refresh UI
         self._atualizar_lista()
@@ -1010,12 +1009,12 @@ class App:
             if event: return "break"
             return
 
-        acao = self._undo_stack.pop()
+        # Peek-then-pop: só remove da pilha após reversão confirmada.
+        acao = self._undo_stack[-1]
 
         try:
             msg = reverter_acao(acao)
-            self.status(msg)
-        except (ReaberturaBloqueadaError, RestauracaoConflitoError) as e:
+        except (ReaberturaBloqueadaError, RestauracaoConflitoError, UndoObsoletoError) as e:
             self.status(str(e), erro=True)
             if event: return "break"
             return
@@ -1025,6 +1024,9 @@ class App:
             if event: return "break"
             return
 
+        if self._undo_stack and self._undo_stack[-1] is acao:
+            self._undo_stack.pop()
+        self.status(msg)
         self._rebuild_abas()
         self._atualizar_lista()
         self._focus_matricula()

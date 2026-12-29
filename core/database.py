@@ -44,6 +44,36 @@ class RestauracaoConflitoError(ValueError):
         self.rid = rid
 
 
+class SaidaLoteInvalidaError(ValueError):
+    """Indica que o conjunto de visitas informado para saída coletiva é inválido."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        rids_invalidos: list[int] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.rids_invalidos = list(rids_invalidos or [])
+
+
+class UndoObsoletoError(ValueError):
+    """Indica que a ação de desfazer não corresponde mais ao estado atual do banco."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        rid: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.rid = rid
+
+
 @contextmanager
 def get_conn():
     conn = sqlite3.connect(DB_FILE)
@@ -71,7 +101,15 @@ def _transacao_imediata():
                 conn.execute("ROLLBACK")
             except Exception:
                 pass
-        if not isinstance(e, (ReaberturaBloqueadaError, RestauracaoConflitoError)):
+        if not isinstance(
+            e,
+            (
+                ReaberturaBloqueadaError,
+                RestauracaoConflitoError,
+                SaidaLoteInvalidaError,
+                UndoObsoletoError,
+            ),
+        ):
             log.error("Erro no banco: %s", e)
         raise
     finally:
@@ -285,6 +323,99 @@ def finalizar_registro(rid: int, hora_saida: str | None) -> None:
         )
 
 
+def finalizar_registros_lote(rids: list[int], hora_saida: str | None) -> list[dict]:
+    """Valida todo o conjunto e finaliza as visitas ativas em uma única transação SQLite."""
+    if not rids:
+        return []
+
+    dedup: list[int] = []
+    vistos: set[int] = set()
+    for rid in rids:
+        if isinstance(rid, bool) or not isinstance(rid, int):
+            raise SaidaLoteInvalidaError(
+                f"Identificador de registro inválido para saída coletiva: {rid!r}.",
+                reason="id_invalido",
+                rids_invalidos=[],
+            )
+        if rid not in vistos:
+            vistos.add(rid)
+            dedup.append(rid)
+
+    with _transacao_imediata() as conn:
+        validados: list[tuple[int, str]] = []
+        nao_encontrados: list[int] = []
+        nao_ativos: list[int] = []
+        for rid in dedup:
+            row = conn.execute(
+                "SELECT id, nome, status FROM registros WHERE id=?",
+                (rid,),
+            ).fetchone()
+            if not row:
+                nao_encontrados.append(rid)
+            elif row[2] != "ATIVO":
+                nao_ativos.append(rid)
+            else:
+                validados.append((row[0], row[1]))
+
+        if nao_encontrados:
+            invalidos = nao_encontrados + nao_ativos
+            ids_str = ", ".join(f"#{r}" for r in nao_encontrados)
+            raise SaidaLoteInvalidaError(
+                f"Não é possível registrar saída coletiva: registro(s) não encontrado(s) ({ids_str}).",
+                reason="nao_encontrado",
+                rids_invalidos=invalidos,
+            )
+        if nao_ativos:
+            ids_str = ", ".join(f"#{r}" for r in nao_ativos)
+            raise SaidaLoteInvalidaError(
+                f"Não é possível registrar saída coletiva: registro(s) não está(ão) ativo(s) ({ids_str}).",
+                reason="nao_ativo",
+                rids_invalidos=nao_ativos,
+            )
+
+        encerrados: list[dict] = []
+        for rid, nome in validados:
+            cur = conn.execute(
+                "UPDATE registros SET saida=?, status='FINALIZADO' WHERE id=? AND status='ATIVO'",
+                (hora_saida, rid),
+            )
+            if cur.rowcount != 1:
+                raise sqlite3.OperationalError(
+                    f"Falha ao finalizar registro #{rid} no lote: {cur.rowcount} linha(s) afetada(s)."
+                )
+            encerrados.append({"rid": rid, "nome": nome, "saida": hora_saida})
+        return encerrados
+
+
+def reverter_entrada_db(rid: int) -> None:
+    """Remove atomicamente uma entrada recém-registrada ainda ativa."""
+    with _transacao_imediata() as conn:
+        row = conn.execute(
+            "SELECT id, status FROM registros WHERE id=?",
+            (rid,),
+        ).fetchone()
+        if not row:
+            raise UndoObsoletoError(
+                f"Não é possível desfazer a entrada: registro #{rid} não encontrado.",
+                reason="nao_encontrado",
+                rid=rid,
+            )
+        if row[1] != "ATIVO":
+            raise UndoObsoletoError(
+                f"Não é possível desfazer a entrada: registro #{rid} já foi finalizado.",
+                reason="ja_finalizado",
+                rid=rid,
+            )
+        cur = conn.execute(
+            "DELETE FROM registros WHERE id=? AND status='ATIVO'",
+            (rid,),
+        )
+        if cur.rowcount != 1:
+            raise sqlite3.OperationalError(
+                f"Falha ao reverter entrada #{rid}: {cur.rowcount} linha(s) afetada(s)."
+            )
+
+
 def _validar_reabertura_conn(
     conn,
     *,
@@ -358,6 +489,12 @@ def reabrir_registro(rid: int, data_ref: str | date | datetime | None = None) ->
                 reason="nao_encontrado",
                 rid=rid,
             )
+        if row[3] == "ATIVO":
+            raise UndoObsoletoError(
+                f"Não é possível desfazer a saída: registro #{rid} já está ativo.",
+                reason="ja_ativo_mesmo_registro",
+                rid=rid,
+            )
         _validar_reabertura_conn(
             conn,
             rid=rid,
@@ -365,10 +502,14 @@ def reabrir_registro(rid: int, data_ref: str | date | datetime | None = None) ->
             data_str=row[2],
             ref_dt=ref_dt,
         )
-        conn.execute(
-            "UPDATE registros SET saida=NULL, status='ATIVO' WHERE id=?",
+        cur = conn.execute(
+            "UPDATE registros SET saida=NULL, status='ATIVO' WHERE id=? AND status!='ATIVO'",
             (rid,),
         )
+        if cur.rowcount != 1:
+            raise sqlite3.OperationalError(
+                f"Falha ao reabrir registro #{rid}: {cur.rowcount} linha(s) afetada(s)."
+            )
 
 
 def registrar_entrada_db(
@@ -594,7 +735,30 @@ def reverter_despejo_entrada_db(
     e grava operações pendentes de aviso na outbox."""
     ref_dt = _coercionar_data_ref(data_ref)
     with _transacao_imediata() as conn:
-        conn.execute("DELETE FROM registros WHERE id=?", (rid_novo,))
+        row_novo = conn.execute(
+            "SELECT id, status FROM registros WHERE id=?",
+            (rid_novo,),
+        ).fetchone()
+        if not row_novo:
+            raise UndoObsoletoError(
+                f"Não é possível desfazer o despejo: registro #{rid_novo} não encontrado.",
+                reason="nao_encontrado",
+                rid=rid_novo,
+            )
+        if row_novo[1] != "ATIVO":
+            raise UndoObsoletoError(
+                f"Não é possível desfazer o despejo: registro #{rid_novo} já foi finalizado.",
+                reason="ja_finalizado",
+                rid=rid_novo,
+            )
+        cur_del = conn.execute(
+            "DELETE FROM registros WHERE id=? AND status='ATIVO'",
+            (rid_novo,),
+        )
+        if cur_del.rowcount != 1:
+            raise sqlite3.OperationalError(
+                f"Falha ao remover entrada do despejo #{rid_novo}: {cur_del.rowcount} linha(s) afetada(s)."
+            )
         for rid_ant in encerrados:
             row = conn.execute(
                 "SELECT id, matricula, data, status FROM registros WHERE id=?",
@@ -606,6 +770,12 @@ def reverter_despejo_entrada_db(
                     reason="nao_encontrado",
                     rid=rid_ant,
                 )
+            if row[3] == "ATIVO":
+                raise UndoObsoletoError(
+                    f"Não é possível desfazer o despejo: registro #{rid_ant} já está ativo.",
+                    reason="ja_ativo_mesmo_registro",
+                    rid=rid_ant,
+                )
             _validar_reabertura_conn(
                 conn,
                 rid=rid_ant,
@@ -613,10 +783,14 @@ def reverter_despejo_entrada_db(
                 data_str=row[2],
                 ref_dt=ref_dt,
             )
-            conn.execute(
-                "UPDATE registros SET saida=NULL, status='ATIVO' WHERE id=?",
+            cur_upd = conn.execute(
+                "UPDATE registros SET saida=NULL, status='ATIVO' WHERE id=? AND status!='ATIVO'",
                 (rid_ant,),
             )
+            if cur_upd.rowcount != 1:
+                raise sqlite3.OperationalError(
+                    f"Falha ao reabrir ocupante #{rid_ant} no despejo: {cur_upd.rowcount} linha(s) afetada(s)."
+                )
         for m in orfaos_remover or []:
             m_norm = m.strip() if isinstance(m, str) else ""
             if m_norm:
@@ -697,6 +871,70 @@ def atualizar_registro(
             "UPDATE registros SET nome=?, data=?, entrada=?, saida=?, maquina=?, status=? WHERE id=?",
             (nome, data, entrada, nova_saida, maquina, novo_status, rid),
         )
+
+
+def reverter_edicao_db(
+    antes: dict,
+    data_ref: str | date | datetime | None = None,
+) -> None:
+    """Restaura o estado anterior de uma edição (e nome do aluno) em transação única."""
+    if not isinstance(antes, dict) or antes.get("id") is None:
+        raise UndoObsoletoError(
+            "Não é possível desfazer a edição: snapshot inválido (ID ausente).",
+            reason="snapshot_invalido",
+            rid=None,
+        )
+    rid = antes["id"]
+    nova_saida = antes.get("saida") or None
+    status_orig = antes.get("status")
+    novo_status = (
+        status_orig
+        if status_orig in ("ATIVO", "FINALIZADO")
+        else ("FINALIZADO" if nova_saida else "ATIVO")
+    )
+    ref_dt = _coercionar_data_ref(data_ref)
+    with _transacao_imediata() as conn:
+        row = conn.execute(
+            "SELECT id, matricula, data, status FROM registros WHERE id=?",
+            (rid,),
+        ).fetchone()
+        if not row:
+            raise UndoObsoletoError(
+                f"Não é possível desfazer a edição: registro #{rid} não encontrado.",
+                reason="nao_encontrado",
+                rid=rid,
+            )
+        if novo_status == "ATIVO":
+            _validar_reabertura_conn(
+                conn,
+                rid=rid,
+                matricula=row[1],
+                data_str=antes["data"],
+                ref_dt=ref_dt,
+                data_original_str=(row[2] if row[3] != "ATIVO" else None),
+            )
+        conn.execute(
+            "UPDATE registros SET nome=?, data=?, entrada=?, saida=?, maquina=?, status=? WHERE id=?",
+            (
+                antes["nome"],
+                antes["data"],
+                antes["entrada"],
+                nova_saida,
+                antes.get("maquina") or "",
+                novo_status,
+                rid,
+            ),
+        )
+        matricula = antes.get("matricula")
+        if matricula:
+            conn.execute(
+                "UPDATE alunos SET nome=? WHERE matricula=?",
+                (antes["nome"], matricula),
+            )
+            conn.execute(
+                "UPDATE registros SET nome=? WHERE matricula=?",
+                (antes["nome"], matricula),
+            )
 
 
 def capturar_e_deletar_registro(rid: int) -> dict | None:
