@@ -74,6 +74,23 @@ class UndoObsoletoError(ValueError):
         self.rid = rid
 
 
+class BolsistaConflitoError(ValueError):
+    """Indica conflito ou entrada inválida ao renomear um bolsista."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        nome_atual: str | None = None,
+        novo_nome: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.nome_atual = nome_atual
+        self.novo_nome = novo_nome
+
+
 @contextmanager
 def get_conn():
     conn = sqlite3.connect(DB_FILE)
@@ -108,6 +125,7 @@ def _transacao_imediata():
                 RestauracaoConflitoError,
                 SaidaLoteInvalidaError,
                 UndoObsoletoError,
+                BolsistaConflitoError,
             ),
         ):
             log.error("Erro no banco: %s", e)
@@ -1343,3 +1361,84 @@ def inserir_bolsista(nome: str) -> None:
 def deletar_bolsista(nome: str) -> None:
     with get_conn() as conn:
         conn.execute("DELETE FROM bolsistas WHERE nome=?", (nome,))
+
+
+def renomear_bolsista_db(nome_atual: str, novo_nome: str) -> bool:
+    """Renomeia um bolsista via UPDATE transacional, sem alterar o histórico em registros."""
+    if not isinstance(nome_atual, str) or not nome_atual.strip():
+        raise BolsistaConflitoError(
+            "Nome atual do bolsista é inválido.",
+            reason="nome_invalido",
+            nome_atual=nome_atual if isinstance(nome_atual, str) else None,
+            novo_nome=novo_nome if isinstance(novo_nome, str) else None,
+        )
+    if not isinstance(novo_nome, str) or not novo_nome.strip():
+        raise BolsistaConflitoError(
+            "O novo nome do bolsista não pode ficar vazio.",
+            reason="nome_invalido",
+            nome_atual=nome_atual,
+            novo_nome=novo_nome if isinstance(novo_nome, str) else None,
+        )
+    novo = novo_nome.strip()
+    with _transacao_imediata() as conn:
+        existe_atual = conn.execute(
+            "SELECT 1 FROM bolsistas WHERE nome=?",
+            (nome_atual,),
+        ).fetchone()
+        if not existe_atual:
+            raise BolsistaConflitoError(
+                f"Bolsista '{nome_atual}' não encontrado.",
+                reason="nao_encontrado",
+                nome_atual=nome_atual,
+                novo_nome=novo,
+            )
+        if novo == nome_atual:
+            return False
+        existe_novo = conn.execute(
+            "SELECT 1 FROM bolsistas WHERE nome=?",
+            (novo,),
+        ).fetchone()
+        if existe_novo:
+            raise BolsistaConflitoError(
+                f"Já existe um bolsista cadastrado como '{novo}'. Os dois nomes foram preservados.",
+                reason="ja_existe",
+                nome_atual=nome_atual,
+                novo_nome=novo,
+            )
+        try:
+            cur = conn.execute(
+                "UPDATE bolsistas SET nome=? WHERE nome=?",
+                (novo, nome_atual),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise BolsistaConflitoError(
+                f"Já existe um bolsista cadastrado como '{novo}'. Os dois nomes foram preservados.",
+                reason="ja_existe",
+                nome_atual=nome_atual,
+                novo_nome=novo,
+            ) from exc
+        if cur.rowcount != 1:
+            raise sqlite3.OperationalError(
+                f"Falha ao renomear bolsista '{nome_atual}': {cur.rowcount} linha(s) afetada(s)."
+            )
+        return True
+
+
+def importar_bolsistas_db(nomes: list[str]) -> dict:
+    """Importa uma lista de nomes de bolsistas em transação única usando cursor.rowcount."""
+    limpos = [n.strip() for n in nomes if isinstance(n, str) and n.strip()]
+    if not limpos:
+        return {"inseridos": 0, "ignorados": 0}
+    inseridos = 0
+    ignorados = 0
+    with _transacao_imediata() as conn:
+        for nome in limpos:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO bolsistas (nome) VALUES (?)",
+                (nome,),
+            )
+            if cur.rowcount == 1:
+                inseridos += 1
+            else:
+                ignorados += 1
+    return {"inseridos": inseridos, "ignorados": ignorados}

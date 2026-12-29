@@ -21,6 +21,7 @@ from datetime import date, datetime, timedelta
 
 from core.config import CONFIG_FILE, EXPORT_DIR, DB_FILE, LOG_FILE, BASE_DIR, VERSAO_ATUAL, NOMES_MESES
 from core.database import (
+    BolsistaConflitoError,
     ReaberturaBloqueadaError,
     RestauracaoConflitoError,
     SaidaLoteInvalidaError,
@@ -522,6 +523,82 @@ def iniciar_turno_bolsista(nome: str, config: dict) -> None:
     config["ultimo_bolsista"] = nome
     config["turno_inicio_iso"] = normalizar_hora_turno()
     save_config(config)
+
+
+def renomear_bolsista(
+    nome_atual: str,
+    novo_nome: str,
+    config: dict | None = None,
+) -> dict:
+    """Renomeia bolsista atomicamente e atualiza ultimo_bolsista se for o turno ativo."""
+    db = _get_db()
+    renomeado = db.renomear_bolsista_db(nome_atual, novo_nome)
+    novo_limpo = novo_nome.strip() if isinstance(novo_nome, str) else ""
+    turno_atualizado = False
+    config_persist_error: str | None = None
+
+    if renomeado:
+        try:
+            cfg_exists = os.path.exists(CONFIG_FILE)
+            if cfg_exists:
+                cfg_disco = load_config()
+                if config_escrita_bloqueada():
+                    if config is None or config.get("ultimo_bolsista") == nome_atual:
+                        diag = obter_diagnostico_config()
+                        config_persist_error = (
+                            diag["message"]
+                            if diag and diag.get("message")
+                            else "Gravação de config.json bloqueada."
+                        )
+                elif cfg_disco.get("ultimo_bolsista") == nome_atual:
+                    cfg_disco["ultimo_bolsista"] = novo_limpo
+                    save_config(cfg_disco)
+                    turno_atualizado = True
+                    if isinstance(config, dict):
+                        config["ultimo_bolsista"] = novo_limpo
+            elif isinstance(config, dict) and config.get("ultimo_bolsista") == nome_atual:
+                cfg_disco = load_config()
+                cfg_disco["ultimo_bolsista"] = novo_limpo
+                save_config(cfg_disco)
+                turno_atualizado = True
+                config["ultimo_bolsista"] = novo_limpo
+        except Exception as exc:
+            config_persist_error = str(exc)
+            turno_atualizado = False
+            log.error(
+                "Falha ao atualizar ultimo_bolsista em config.json após renomear '%s' -> '%s': %s",
+                nome_atual,
+                novo_limpo,
+                exc,
+            )
+
+    return {
+        "renomeado": renomeado,
+        "nome_anterior": nome_atual,
+        "novo_nome": novo_limpo,
+        "turno_atualizado": turno_atualizado,
+        "config_persist_error": config_persist_error,
+    }
+
+
+def importar_bolsistas_csv(caminho_csv: str) -> dict:
+    """Lê todo o CSV e importa bolsistas em transação única, contando apenas inserções reais."""
+    if not isinstance(caminho_csv, str) or not caminho_csv.strip():
+        raise ValueError("Caminho do arquivo CSV inválido.")
+    nomes: list[str] = []
+    with open(caminho_csv, newline="", encoding="utf-8-sig") as f:
+        reader = csv.reader(f)
+        for row in reader:
+            if row:
+                nome = row[0].strip()
+                if nome:
+                    nomes.append(nome)
+    res = _get_db().importar_bolsistas_db(nomes)
+    return {
+        "inseridos": res["inseridos"],
+        "ignorados": res["ignorados"],
+        "total_lidos": len(nomes),
+    }
 
 
 def verificar_alerta_turno(config: dict, duracao_horas: int = 2) -> bool:

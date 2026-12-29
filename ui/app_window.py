@@ -575,10 +575,20 @@ class App:
         self.menu.add_separator()
         
         def on_bolsistas_changed():
-            self.combo_bolsista["values"] = __import__('core.database').database.buscar_bolsistas()
+            bolsistas = buscar_bolsistas()
+            self.combo_bolsista["values"] = bolsistas
+            ultimo = self.config.get("ultimo_bolsista")
+            atual = self.combo_bolsista.get()
+            if ultimo and ultimo in bolsistas:
+                self.combo_bolsista.set(ultimo)
+            elif atual not in bolsistas:
+                self.combo_bolsista.set(bolsistas[0] if bolsistas else "")
             self._focus_matricula()
 
-        self.menu.add_command(label="Bolsistas",           command=lambda: abrir_bolsistas(self.root, on_bolsistas_changed))
+        self.menu.add_command(
+            label="Bolsistas",
+            command=lambda: abrir_bolsistas(self.root, on_bolsistas_changed, config=self.config),
+        )
         self.menu.add_command(label="Alunos / Servidores", command=lambda: abrir_alunos(self.root, lambda: (self._atualizar_lista(), self._focus_matricula())))
         self.menu.add_separator()
         self.menu.add_command(label="Configurações",       command=self._abrir_configuracoes)

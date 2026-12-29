@@ -538,7 +538,6 @@ def popup_sem_matricula(parent: tk.Tk | tk.Toplevel) -> tuple[str, str] | None:
 
 
 from tkinter import ttk, messagebox, filedialog
-import csv
 import logging
 import queue
 import threading
@@ -552,7 +551,9 @@ from core.database import (
     buscar_export_semana
 )
 from core.services import (
+    BolsistaConflitoError,
     agora, datas_semana_atual, iniciar_turno_bolsista,
+    renomear_bolsista, importar_bolsistas_csv,
     postergar_ota_hoje, baixar_e_aplicar_ota, iniciar_aplicacao_ota_async
 )
 
@@ -1253,7 +1254,7 @@ def visualizar_db(parent):
 
 
 
-def abrir_bolsistas(parent, on_success_callback=None):
+def abrir_bolsistas(parent, on_success_callback=None, config=None):
     t = TEMAS["default"]
     bg, fg, field = t["bg"], t["fg"], t["field"]
     select_btn = "#35383e"
@@ -1324,14 +1325,27 @@ def abrir_bolsistas(parent, on_success_callback=None):
         if not sel:
             messagebox.showinfo("Editar", "Selecione um bolsista primeiro.", parent=win)
             return
-        nome_atual = tree.item(sel[0])["values"][0]
+        nome_atual = str(tree.item(sel[0])["values"][0])
         novo_nome = pedir_input(win, "Editar", "Nome:", valor_inicial=nome_atual)
-        if novo_nome and novo_nome != nome_atual:
-            deletar_bolsista(nome_atual)
-            inserir_bolsista(novo_nome)
-            recarregar()
-            if on_success_callback:
-                on_success_callback()
+        if not novo_nome or novo_nome == nome_atual:
+            return
+        try:
+            res = renomear_bolsista(nome_atual, novo_nome, config=config)
+        except BolsistaConflitoError as e:
+            messagebox.showwarning("Editar", str(e), parent=win)
+            return
+        except Exception as e:
+            messagebox.showerror("Erro", f"Falha ao renomear bolsista: {e}", parent=win)
+            return
+        recarregar()
+        if on_success_callback:
+            on_success_callback()
+        if res.get("config_persist_error"):
+            messagebox.showwarning(
+                "Editar",
+                f"Bolsista renomeado para '{res['novo_nome']}', mas não foi possível atualizar o turno ativo em config.json: {res['config_persist_error']}",
+                parent=win,
+            )
 
     def remover():
         sel = tree.selection()
@@ -1353,23 +1367,20 @@ def abrir_bolsistas(parent, on_success_callback=None):
         )
         if not path:
             return
-        importados = 0
         try:
-            with open(path, newline="", encoding="utf-8-sig") as f:
-                reader = csv.reader(f)
-                for row in reader:
-                    if row:
-                        nome = row[0].strip()
-                        if nome:
-                            inserir_bolsista(nome)
-                            importados += 1
+            res = importar_bolsistas_csv(path)
         except Exception as e:
             messagebox.showerror("Erro", f"Falha ao importar: {e}", parent=win)
             return
         recarregar()
         if on_success_callback:
             on_success_callback()
-        messagebox.showinfo("Importar", f"{importados} bolsista(s) importado(s).", parent=win)
+        inseridos = res["inseridos"]
+        ignorados = res["ignorados"]
+        msg = f"{inseridos} bolsista(s) importado(s)."
+        if ignorados > 0:
+            msg += f" ({ignorados} duplicado(s) ignorado(s).)"
+        messagebox.showinfo("Importar", msg, parent=win)
 
     # ── Buttons ───────────────────────────────────────────────────
     btn_frame = tk.Frame(win, bg=bg)
