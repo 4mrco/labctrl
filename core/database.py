@@ -119,7 +119,7 @@ _BASE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         exportado INTEGER DEFAULT 0
     )""",
     "CREATE TABLE IF NOT EXISTS bolsistas (nome TEXT PRIMARY KEY)",
-    "CREATE TABLE IF NOT EXISTS orfaos_avisos_pendentes (matricula TEXT PRIMARY KEY)",
+    "CREATE TABLE IF NOT EXISTS orfaos_avisos_pendentes (matricula TEXT PRIMARY KEY, acao TEXT NOT NULL DEFAULT 'add')",
     "CREATE INDEX IF NOT EXISTS idx_registros_data ON registros(data)",
     "CREATE INDEX IF NOT EXISTS idx_registros_matricula ON registros(matricula)",
 )
@@ -141,7 +141,7 @@ _REQUIRED_SCHEMA_COLUMNS: dict[str, set[str]] = {
         "exportado",
     },
     "bolsistas": {"nome"},
-    "orfaos_avisos_pendentes": {"matricula"},
+    "orfaos_avisos_pendentes": {"matricula", "acao"},
 }
 
 
@@ -210,6 +210,14 @@ def _migrar_schema(c) -> None:
         if "exportado" not in _obter_colunas_tabela(c, "registros"):
             raise sqlite3.OperationalError(
                 "Falha ao confirmar coluna 'exportado' em 'registros' após migração."
+            )
+
+    cols_outbox = _obter_colunas_tabela(c, "orfaos_avisos_pendentes")
+    if "acao" not in cols_outbox:
+        c.execute("ALTER TABLE orfaos_avisos_pendentes ADD COLUMN acao TEXT NOT NULL DEFAULT 'add'")
+        if "acao" not in _obter_colunas_tabela(c, "orfaos_avisos_pendentes"):
+            raise sqlite3.OperationalError(
+                "Falha ao confirmar coluna 'acao' em 'orfaos_avisos_pendentes' após migração."
             )
 
     _validar_pos_condicoes_schema(c)
@@ -363,12 +371,227 @@ def reabrir_registro(rid: int, data_ref: str | date | datetime | None = None) ->
         )
 
 
+def registrar_entrada_db(
+    matricula: str | None,
+    nome: str,
+    data: str,
+    hora: str,
+    maquina: str,
+    bolsista: str,
+    *,
+    novo_cadastro: bool = False,
+    tipo_cadastro: str = "aluno",
+    limpar_aviso_orfao: bool = False,
+) -> dict:
+    """Registra entrada (e opcionalmente cria novo cadastro em alunos) em transação única."""
+    with _transacao_imediata() as conn:
+        if matricula:
+            row_ativo = conn.execute(
+                """SELECT id FROM registros
+                   WHERE matricula=? AND status='ATIVO'
+                   ORDER BY id DESC LIMIT 1""",
+                (matricula,),
+            ).fetchone()
+            if row_ativo:
+                return {
+                    "status": "ja_ativo",
+                    "rid_ativo": row_ativo[0],
+                    "nome": nome,
+                }
+
+        aluno_criado = False
+        if novo_cadastro and matricula:
+            existente = conn.execute(
+                "SELECT nome FROM alunos WHERE matricula=?",
+                (matricula,),
+            ).fetchone()
+            if not existente:
+                conn.execute(
+                    "INSERT INTO alunos (matricula, nome, tipo) VALUES (?,?,?)",
+                    (matricula, nome, tipo_cadastro),
+                )
+                aluno_criado = True
+
+        cur = conn.execute(
+            """INSERT INTO registros
+               (matricula,nome,data,entrada,maquina,bolsista,status)
+               VALUES (?,?,?,?,?,?,'ATIVO')""",
+            (matricula, nome, data, hora, maquina, bolsista),
+        )
+        rid = int(cur.lastrowid)
+
+        aviso_removido = False
+        if matricula:
+            pendente_add = conn.execute(
+                "SELECT 1 FROM orfaos_avisos_pendentes WHERE matricula=? AND acao='add'",
+                (matricula,),
+            ).fetchone()
+            if limpar_aviso_orfao or pendente_add:
+                conn.execute(
+                    """INSERT INTO orfaos_avisos_pendentes (matricula, acao)
+                       VALUES (?, 'remove')
+                       ON CONFLICT(matricula) DO UPDATE SET acao='remove'""",
+                    (matricula,),
+                )
+                aviso_removido = True
+
+        return {
+            "status": "entrada_registrada",
+            "rid": rid,
+            "nome": nome,
+            "hora": hora,
+            "aluno_criado": aluno_criado,
+            "aviso_orfao_removido": aviso_removido,
+        }
+
+
+def executar_entrada_com_despejo_db(
+    matricula: str | None,
+    nome: str,
+    data: str,
+    hora: str,
+    machine: str,
+    bolsista: str,
+    ocupantes_esperados: list[tuple[str, str, int]],
+    *,
+    novo_cadastro: bool = False,
+    tipo_cadastro: str = "aluno",
+    orfaos_existentes: set[str] | None = None,
+) -> dict:
+    """Revalida ocupantes, finaliza saídas abandonadas, cadastra aluno novo (opcional),
+    registra nova entrada e grava pendências de aviso na outbox em transação SQLite única.
+    """
+    with _transacao_imediata() as conn:
+        if matricula:
+            row_ativo = conn.execute(
+                """SELECT id FROM registros
+                   WHERE matricula=? AND status='ATIVO'
+                   ORDER BY id DESC LIMIT 1""",
+                (matricula,),
+            ).fetchone()
+            if row_ativo:
+                return {
+                    "status": "ja_ativo",
+                    "rid_ativo": row_ativo[0],
+                    "nome": nome,
+                    "motivo": f"{nome} já possui uma visita ativa (#{row_ativo[0]}).",
+                }
+
+        rids_esperados: list[int] = []
+        vistos: set[int] = set()
+        for _nome_ant, _mat_ant, rid_ant in ocupantes_esperados:
+            if rid_ant not in vistos:
+                vistos.add(rid_ant)
+                rids_esperados.append(rid_ant)
+
+        ativos_maquina = conn.execute(
+            """SELECT id, matricula, nome FROM registros
+               WHERE status='ATIVO' AND maquina=?
+               ORDER BY id""",
+            (machine,),
+        ).fetchall()
+        inesperados = [r for r in ativos_maquina if r[0] not in vistos]
+        if inesperados:
+            nomes_novos = ", ".join(r[2] for r in inesperados)
+            return {
+                "status": "ocupacao_alterada",
+                "nome": nome,
+                "machine": machine,
+                "ocupantes_atuais": [(r[2], r[1], r[0]) for r in ativos_maquina],
+                "motivo": f"A ocupação do PC {machine} mudou ({nomes_novos}). Confirme novamente.",
+            }
+
+        pendentes_add = {
+            r[0]
+            for r in conn.execute(
+                "SELECT matricula FROM orfaos_avisos_pendentes WHERE acao='add'"
+            ).fetchall()
+            if r[0]
+        }
+        existentes: set[str] = set(orfaos_existentes or set()) | pendentes_add
+
+        encerrados: list[int] = []
+        orfaos_adicionados: list[str] = []
+        for rid_ant in rids_esperados:
+            row = conn.execute(
+                "SELECT id, matricula, maquina, status FROM registros WHERE id=?",
+                (rid_ant,),
+            ).fetchone()
+            if not row or row[3] != "ATIVO" or row[2] != machine:
+                continue
+            cur = conn.execute(
+                "UPDATE registros SET saida=?, status='FINALIZADO' WHERE id=? AND status='ATIVO'",
+                (hora, rid_ant),
+            )
+            if cur.rowcount != 1:
+                continue
+            encerrados.append(rid_ant)
+            mat_db = row[1].strip() if isinstance(row[1], str) else ""
+            if mat_db and mat_db not in existentes:
+                orfaos_adicionados.append(mat_db)
+                existentes.add(mat_db)
+                conn.execute(
+                    """INSERT INTO orfaos_avisos_pendentes (matricula, acao)
+                       VALUES (?, 'add')
+                       ON CONFLICT(matricula) DO UPDATE SET acao='add'""",
+                    (mat_db,),
+                )
+
+        aluno_criado = False
+        if novo_cadastro and matricula:
+            existente = conn.execute(
+                "SELECT nome FROM alunos WHERE matricula=?",
+                (matricula,),
+            ).fetchone()
+            if not existente:
+                conn.execute(
+                    "INSERT INTO alunos (matricula, nome, tipo) VALUES (?,?,?)",
+                    (matricula, nome, tipo_cadastro),
+                )
+                aluno_criado = True
+
+        cur = conn.execute(
+            """INSERT INTO registros
+               (matricula,nome,data,entrada,maquina,bolsista,status)
+               VALUES (?,?,?,?,?,?,'ATIVO')""",
+            (matricula, nome, data, hora, machine, bolsista),
+        )
+        novo_rid = int(cur.lastrowid)
+
+        orfaos_removidos: list[str] = []
+        mat_ent = matricula.strip() if isinstance(matricula, str) else ""
+        if mat_ent and mat_ent in existentes:
+            orfaos_removidos.append(mat_ent)
+            conn.execute(
+                """INSERT INTO orfaos_avisos_pendentes (matricula, acao)
+                   VALUES (?, 'remove')
+                   ON CONFLICT(matricula) DO UPDATE SET acao='remove'""",
+                (mat_ent,),
+            )
+
+        return {
+            "status": "entrada_registrada",
+            "tipo": "despejo_entrada",
+            "rid": novo_rid,
+            "nome": nome,
+            "hora": hora,
+            "encerrados": encerrados,
+            "orfaos_adicionados": orfaos_adicionados,
+            "orfaos_removidos": orfaos_removidos,
+            "aluno_criado": aluno_criado,
+        }
+
+
 def reverter_despejo_entrada_db(
     rid_novo: int,
     encerrados: list[int],
+    *,
+    orfaos_remover: list[str] | None = None,
+    orfaos_restaurar: list[str] | None = None,
     data_ref: str | date | datetime | None = None,
 ) -> None:
-    """Reverte em transação SQLite única a entrada do despejo e a reabertura dos ocupantes."""
+    """Reverte em transação SQLite única a entrada do despejo, a reabertura dos ocupantes
+    e grava operações pendentes de aviso na outbox."""
     ref_dt = _coercionar_data_ref(data_ref)
     with _transacao_imediata() as conn:
         conn.execute("DELETE FROM registros WHERE id=?", (rid_novo,))
@@ -394,6 +617,24 @@ def reverter_despejo_entrada_db(
                 "UPDATE registros SET saida=NULL, status='ATIVO' WHERE id=?",
                 (rid_ant,),
             )
+        for m in orfaos_remover or []:
+            m_norm = m.strip() if isinstance(m, str) else ""
+            if m_norm:
+                conn.execute(
+                    """INSERT INTO orfaos_avisos_pendentes (matricula, acao)
+                       VALUES (?, 'remove')
+                       ON CONFLICT(matricula) DO UPDATE SET acao='remove'""",
+                    (m_norm,),
+                )
+        for m in orfaos_restaurar or []:
+            m_norm = m.strip() if isinstance(m, str) else ""
+            if m_norm:
+                conn.execute(
+                    """INSERT INTO orfaos_avisos_pendentes (matricula, acao)
+                       VALUES (?, 'add')
+                       ON CONFLICT(matricula) DO UPDATE SET acao='add'""",
+                    (m_norm,),
+                )
 
 
 @safe_query(None)
@@ -675,7 +916,9 @@ def encerrar_registros_orfaos_db(data_ref: str | date | datetime | None = None) 
             )
             if matricula:
                 conn.execute(
-                    "INSERT OR IGNORE INTO orfaos_avisos_pendentes (matricula) VALUES (?)",
+                    """INSERT INTO orfaos_avisos_pendentes (matricula, acao)
+                       VALUES (?, 'add')
+                       ON CONFLICT(matricula) DO UPDATE SET acao='add'""",
                     (matricula,),
                 )
             encerrados.append(
@@ -688,9 +931,18 @@ def encerrar_registros_orfaos_db(data_ref: str | date | datetime | None = None) 
 def buscar_avisos_orfaos_pendentes() -> list[str]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT matricula FROM orfaos_avisos_pendentes ORDER BY matricula"
+            "SELECT matricula FROM orfaos_avisos_pendentes WHERE acao='add' ORDER BY matricula"
         ).fetchall()
     return [r[0] for r in rows if r[0]]
+
+
+@safe_query([])
+def buscar_operacoes_orfaos_pendentes() -> list[tuple[str, str]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT matricula, acao FROM orfaos_avisos_pendentes ORDER BY matricula"
+        ).fetchall()
+    return [(r[0], r[1]) for r in rows if r[0]]
 
 
 def limpar_avisos_orfaos_pendentes(matriculas: list[str]) -> None:
@@ -700,6 +952,16 @@ def limpar_avisos_orfaos_pendentes(matriculas: list[str]) -> None:
         conn.executemany(
             "DELETE FROM orfaos_avisos_pendentes WHERE matricula=?",
             [(m,) for m in matriculas if m],
+        )
+
+
+def limpar_operacoes_orfaos_pendentes(operacoes: list[tuple[str, str]]) -> None:
+    if not operacoes:
+        return
+    with get_conn() as conn:
+        conn.executemany(
+            "DELETE FROM orfaos_avisos_pendentes WHERE matricula=? AND acao=?",
+            [(m, a) for m, a in operacoes if m],
         )
 
 

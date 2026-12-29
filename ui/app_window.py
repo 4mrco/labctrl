@@ -1145,7 +1145,14 @@ class App:
             pass
         return True
 
-    def _fluxo_entrada(self, matricula: str | None, nome: str) -> bool:
+    def _fluxo_entrada(
+        self,
+        matricula: str | None,
+        nome: str,
+        *,
+        novo_cadastro: bool = False,
+        tipo_cadastro: str = "aluno",
+    ) -> bool:
         """UI glue: chama o serviço de entrada e reage ao resultado."""
         # Check for active session FIRST, before showing the map
         if matricula:
@@ -1176,12 +1183,21 @@ class App:
 
         try:
             resultado = processar_entrada(
-                matricula, nome,
-                maquina_real, self.combo_bolsista.get(),
+                matricula,
+                nome,
+                maquina_real,
+                self.combo_bolsista.get(),
+                novo_cadastro=novo_cadastro,
+                tipo_cadastro=tipo_cadastro,
+                config=self.config,
             )
         except Exception as e:
             log.error("Falha ao registrar entrada: %s", e)
             self.status("Erro ao registrar entrada.", erro=True)
+            return False
+
+        if resultado["status"] == "ja_ativo":
+            self.status(f"{nome} já tem entrada ativa.", erro=True)
             return False
 
         # status == "entrada_registrada"
@@ -1212,22 +1228,20 @@ class App:
             nome, tipo = res
             if tipo == "Servidor":
                 mat_db = gerar_id_servidor(nome)
-                if not buscar_aluno(mat_db):
-                    try:
-                        inserir_aluno(mat_db, nome, tipo="servidor")
-                    except Exception as e:
-                        log.error("Falha ao inserir servidor: %s", e)
-                        self.status("Erro ao cadastrar servidor.", erro=True)
-                        return
+                eh_novo = buscar_aluno(mat_db) is None
+                tipo_cad = "servidor"
             else:
                 mat_db = None
-            if self._fluxo_entrada(mat_db, nome):
+                eh_novo = False
+                tipo_cad = "aluno"
+            if self._fluxo_entrada(mat_db, nome, novo_cadastro=eh_novo, tipo_cadastro=tipo_cad):
                 self._rebuild_abas()
                 self._ph_matricula.set("Matrícula")
             self._focus_matricula()
             return
 
         resultado = buscar_aluno(matricula)
+        eh_novo = False
         if not resultado:
             res = pedir_nome_com_matricula(self.root, matricula)
             if not res:
@@ -1241,16 +1255,11 @@ class App:
             if resultado:
                 nome = resultado[0]
             else:
-                try:
-                    inserir_aluno(matricula, nome, tipo="aluno")
-                except Exception as e:
-                    log.error("Falha ao inserir aluno: %s", e)
-                    self.status("Erro ao cadastrar aluno.", erro=True)
-                    return
+                eh_novo = True
         else:
             nome = resultado[0]
 
-        if self._fluxo_entrada(matricula, nome):
+        if self._fluxo_entrada(matricula, nome, novo_cadastro=eh_novo, tipo_cadastro="aluno"):
             self._rebuild_abas()
             # Reset fields for next registration
             self._ph_matricula.set("")
@@ -1287,15 +1296,9 @@ class App:
             return
 
         matricula = gerar_id_servidor(nome)
-        if not buscar_aluno(matricula):
-            try:
-                inserir_aluno(matricula, nome, tipo="servidor")
-            except Exception as e:
-                log.error("Falha ao inserir servidor: %s", e)
-                self.status("Erro ao cadastrar servidor.", erro=True)
-                return
+        eh_novo = buscar_aluno(matricula) is None
 
-        if self._fluxo_entrada(matricula, nome):
+        if self._fluxo_entrada(matricula, nome, novo_cadastro=eh_novo, tipo_cadastro="servidor"):
             self._rebuild_abas()
             self._atualizar_lista()
 

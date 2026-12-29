@@ -1106,7 +1106,9 @@ class KioskFrame(tk.Frame):
             return "break" if event else None
         try:
             msg = reverter_acao(self._undo_action)
-            self.config.update(load_config())
+            from core.services import config_escrita_bloqueada
+            if not config_escrita_bloqueada():
+                self.config.update(load_config())
         except (ReaberturaBloqueadaError, RestauracaoConflitoError) as e:
             self._flash_feedback(str(e))
             return "break" if event else None
@@ -1603,22 +1605,32 @@ class KioskFrame(tk.Frame):
         self._busy("Registrando entrada…")
         p = self._pending
         try:
-            if p["novo"]:
-                inserir_aluno(p["matricula"], p["nome"], p["tipo"])
-            if p.get("matricula"):
-                orfaos = self.config.get("orfaos_sem_saida", [])
-                if isinstance(orfaos, list) and p["matricula"] in orfaos:
-                    orfaos.remove(p["matricula"])
             res = processar_entrada_com_despejo(
-                p["matricula"], p["nome"], machine, self._bolsista(), ocupantes, self.config
+                p["matricula"],
+                p["nome"],
+                machine,
+                self._bolsista(),
+                ocupantes,
+                self.config,
+                novo_cadastro=bool(p.get("novo")),
+                tipo_cadastro=p.get("tipo", "aluno"),
             )
             if res["status"] == "ja_ativo":
                 self._toast(f"{p['nome']} já está dentro do laboratório.", "error")
+            elif res["status"] == "ocupacao_alterada":
+                self._reset()
+                self._refresh_map()
+                self._flash_feedback(
+                    res.get("motivo") or f"A ocupação do PC {machine} mudou. Tente novamente.",
+                    kind="warn",
+                )
+                return
             else:
                 self._push_undo(res)
                 self._toast(f"Entrada registrada: {p['nome']} (PC {machine}) às {res['hora']}")
         except Exception as e:  # noqa: BLE001
             self._reset()
+            self._refresh_map()
             self._flash_feedback(f"Erro ao registrar: {e}")
             return
         self._reset()
@@ -1647,26 +1659,25 @@ class KioskFrame(tk.Frame):
         self._busy("Registrando entrada…")
         p = self._pending
         try:
-            if p["novo"]:
-                inserir_aluno(p["matricula"], p["nome"], p["tipo"])
-            res = processar_entrada(p["matricula"], p["nome"], machine, self._bolsista())
+            res = processar_entrada(
+                p["matricula"],
+                p["nome"],
+                machine,
+                self._bolsista(),
+                novo_cadastro=bool(p.get("novo")),
+                tipo_cadastro=p.get("tipo", "aluno"),
+                config=self.config,
+            )
             if res["status"] == "ja_ativo":
                 self._toast(f"{p['nome']} já está dentro do laboratório.", "error")
             else:
                 self._push_undo({"tipo": "entrada", "rid": res["rid"], "nome": p["nome"]})
-                if p.get("matricula"):
-                    cfg = load_config()
-                    orfaos = cfg.get("orfaos_sem_saida", [])
-                    if p["matricula"] in orfaos:
-                        orfaos.remove(p["matricula"])
-                        cfg["orfaos_sem_saida"] = orfaos
-                        save_config(cfg)
-                        self.config.update(cfg)
                 destino = "sem máquina" if machine == SEM_MAQUINA else (
                     "Mesa Livre" if machine.startswith("ML") else f"PC {machine}")
                 self._toast(f"Entrada registrada: {p['nome']} ({destino}) às {res['hora']}")
         except Exception as e:  # noqa: BLE001
             self._reset()
+            self._refresh_map()
             self._flash_feedback(f"Erro ao registrar: {e}")
             return
         self._reset()

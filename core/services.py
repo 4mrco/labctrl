@@ -999,32 +999,51 @@ def abrir_diretorio_so(caminho_relativo: str):
 # SERVIÇO: FLUXO DE ENTRADA
 # ─────────────────────────────────────────────
 
-def processar_entrada(matricula: str | None, nome: str, maquina: str, bolsista: str) -> dict:
-    """Executa o fluxo de negócio da entrada no laboratório.
+def processar_entrada(
+    matricula: str | None,
+    nome: str,
+    maquina: str,
+    bolsista: str,
+    *,
+    novo_cadastro: bool = False,
+    tipo_cadastro: str = "aluno",
+    config: dict | None = None,
+) -> dict:
+    """Executa o fluxo de negócio da entrada no laboratório em transação SQLite única.
+
+    Quando ``novo_cadastro=True`` e ``matricula`` não for vazia, cria o aluno/servidor
+    na mesma transação da primeira visita (rollback conjunto em caso de falha).
 
     Retorna um dict com 'status' indicando o resultado:
       - {"status": "ja_ativo",           "rid_ativo": int, "nome": str}
-      - {"status": "entrada_registrada", "rid": int, "nome": str, "hora": str}
+      - {"status": "entrada_registrada", "rid": int, "nome": str, "hora": str, ...}
 
     Não acessa self, não abre janelas Tkinter, não toca na pilha de undo.
     Lança exceção em caso de falha de banco de dados.
     """
     db = _get_db()
-
-    # Se tem matrícula, verifica se já há uma sessão ativa
-    if matricula:
-        rid_ativo = db.buscar_registro_ativo(matricula)
-        if rid_ativo:
-            return {"status": "ja_ativo", "rid_ativo": rid_ativo, "nome": nome}
-
     now = agora()
-    rid = db.inserir_registro(
-        matricula, nome,
-        now.strftime("%d/%m/%Y"), now.strftime("%H:%M"),
-        maquina, bolsista,
+    limpar_aviso = bool(
+        matricula
+        and isinstance(config, dict)
+        and isinstance(config.get("orfaos_sem_saida"), list)
+        and matricula in config["orfaos_sem_saida"]
     )
-
-    return {"status": "entrada_registrada", "rid": rid, "nome": nome, "hora": now.strftime("%H:%M")}
+    res = db.registrar_entrada_db(
+        matricula,
+        nome,
+        now.strftime("%d/%m/%Y"),
+        now.strftime("%H:%M"),
+        maquina,
+        bolsista,
+        novo_cadastro=novo_cadastro,
+        tipo_cadastro=tipo_cadastro,
+        limpar_aviso_orfao=limpar_aviso,
+    )
+    if res["status"] == "entrada_registrada" and res.get("aviso_orfao_removido"):
+        avisos_ok = sincronizar_avisos_orfaos_pendentes(config)
+        res["avisos_pendentes"] = not avisos_ok
+    return res
 
 
 def processar_entrada_com_despejo(
@@ -1034,45 +1053,48 @@ def processar_entrada_com_despejo(
     bolsista: str,
     ocupantes_atuais: list[tuple[str, str, int]],
     config: dict,
+    *,
+    novo_cadastro: bool = False,
+    tipo_cadastro: str = "aluno",
 ) -> dict:
-    """Finaliza sessões abandonadas dos ocupantes anteriores da máquina,
-    adiciona suas matrículas em config['orfaos_sem_saida'], registra a nova
-    entrada do aluno atual e retorna payload compatível com reverter_acao.
+    """Revalida ocupantes, finaliza sessões abandonadas da máquina, cadastra aluno
+    novo (opcional), registra a nova entrada e enfileira avisos na outbox SQLite em
+    uma única transação.
+
+    Retorna resultado explícito com 'status' em:
+      - 'entrada_registrada'
+      - 'ja_ativo'
+      - 'ocupacao_alterada'
     """
     db = _get_db()
-    if matricula:
-        rid_ativo = db.buscar_registro_ativo(matricula)
-        if rid_ativo:
-            return {"status": "ja_ativo", "rid_ativo": rid_ativo, "nome": nome}
+    now = agora()
+    orfaos_cfg = config.get("orfaos_sem_saida", []) if isinstance(config, dict) else []
+    orfaos_existentes = (
+        {m.strip() for m in orfaos_cfg if isinstance(m, str) and m.strip()}
+        if isinstance(orfaos_cfg, list)
+        else set()
+    )
+    res = db.executar_entrada_com_despejo_db(
+        matricula,
+        nome,
+        now.strftime("%d/%m/%Y"),
+        now.strftime("%H:%M"),
+        machine,
+        bolsista,
+        ocupantes_atuais,
+        novo_cadastro=novo_cadastro,
+        tipo_cadastro=tipo_cadastro,
+        orfaos_existentes=orfaos_existentes,
+    )
+    if res["status"] != "entrada_registrada":
+        return res
 
-    hora_atual = agora().strftime("%H:%M")
-    orfaos_sem_saida = config.setdefault("orfaos_sem_saida", [])
-    if not isinstance(orfaos_sem_saida, list):
-        orfaos_sem_saida = []
-        config["orfaos_sem_saida"] = orfaos_sem_saida
-
-    encerrados: list[int] = []
-    orfaos_adicionados: list[str] = []
-
-    for _nome_ant, mat_ant, rid_ant in ocupantes_atuais:
-        db.finalizar_registro(rid_ant, hora_atual)
-        encerrados.append(rid_ant)
-        if mat_ant and mat_ant not in orfaos_sem_saida:
-            orfaos_sem_saida.append(mat_ant)
-            orfaos_adicionados.append(mat_ant)
-
-    save_config(config)
-    res_ent = processar_entrada(matricula, nome, machine, bolsista)
-    novo_rid = res_ent["rid"]
-    return {
-        "status": "entrada_registrada",
-        "tipo": "despejo_entrada",
-        "rid": novo_rid,
-        "nome": nome,
-        "hora": res_ent["hora"],
-        "encerrados": encerrados,
-        "orfaos_adicionados": orfaos_adicionados,
-    }
+    if res.get("orfaos_adicionados") or res.get("orfaos_removidos"):
+        avisos_ok = sincronizar_avisos_orfaos_pendentes(config)
+        res["avisos_pendentes"] = not avisos_ok
+    else:
+        res["avisos_pendentes"] = False
+    return res
 
 
 # ─────────────────────────────────────────────
@@ -1130,17 +1152,12 @@ def reverter_acao(acao: dict) -> str:
         db.reverter_despejo_entrada_db(
             acao["rid"],
             acao.get("encerrados", []),
+            orfaos_remover=acao.get("orfaos_adicionados", []),
+            orfaos_restaurar=acao.get("orfaos_removidos", []),
             data_ref=hoje,
         )
-        orfaos_add = acao.get("orfaos_adicionados", [])
-        if orfaos_add:
-            cfg = load_config()
-            orfaos_atuais = cfg.get("orfaos_sem_saida", [])
-            if isinstance(orfaos_atuais, list):
-                cfg["orfaos_sem_saida"] = [m for m in orfaos_atuais if m not in orfaos_add]
-                save_config(cfg)
-            if isinstance(acao.get("config"), dict):
-                acao["config"]["orfaos_sem_saida"] = list(cfg.get("orfaos_sem_saida", []))
+        if acao.get("orfaos_adicionados") or acao.get("orfaos_removidos"):
+            sincronizar_avisos_orfaos_pendentes(None)
         return f"Entrada de {acao['nome']} desfeita e sessão anterior restaurada."
 
     elif tipo == "remocao":
@@ -1227,16 +1244,17 @@ def obter_ultima_data_observada() -> date | None:
     return _ultima_data_observada
 
 
-def sincronizar_avisos_orfaos_pendentes(config: dict) -> bool:
+def sincronizar_avisos_orfaos_pendentes(config: dict | None = None) -> bool:
     """Drena a outbox SQLite ``orfaos_avisos_pendentes`` para ``config['orfaos_sem_saida']``.
 
-    Retorna True quando não há pendências remanescentes (ou após gravar e limpar a outbox).
-    Retorna False se a persistência em JSON falhar, mantendo as matrículas na outbox.
+    Suporta operações ``'add'`` e ``'remove'``. Retorna True quando não há pendências
+    remanescentes (ou após gravar e limpar a outbox). Retorna False se a persistência
+    em JSON falhar, mantendo as operações na outbox para recuperação posterior.
     """
     global _avisos_orfaos_pendentes_retry
     db = _get_db()
     try:
-        pendentes = db.buscar_avisos_orfaos_pendentes()
+        pendentes = db.buscar_operacoes_orfaos_pendentes()
     except Exception as e:
         log.error("Erro ao consultar outbox de avisos de órfãos: %s", e)
         _avisos_orfaos_pendentes_retry = True
@@ -1255,8 +1273,12 @@ def sincronizar_avisos_orfaos_pendentes(config: dict) -> bool:
     if not isinstance(fresh_orfaos, list):
         fresh_orfaos = []
 
-    for m in pendentes:
-        if m and m not in fresh_orfaos:
+    for m, acao in pendentes:
+        if not m:
+            continue
+        if acao == "remove":
+            fresh_orfaos = [item for item in fresh_orfaos if item != m]
+        elif m not in fresh_orfaos:
             fresh_orfaos.append(m)
 
     fresh_cfg["orfaos_sem_saida"] = fresh_orfaos
@@ -1272,7 +1294,7 @@ def sincronizar_avisos_orfaos_pendentes(config: dict) -> bool:
         config["orfaos_sem_saida"] = list(fresh_orfaos)
 
     try:
-        db.limpar_avisos_orfaos_pendentes(pendentes)
+        db.limpar_operacoes_orfaos_pendentes(pendentes)
     except Exception as e:
         log.error("Falha ao limpar outbox de avisos de órfãos: %s", e)
         _avisos_orfaos_pendentes_retry = True
