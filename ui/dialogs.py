@@ -248,18 +248,18 @@ def mostrar_sobre(parent: tk.Tk | tk.Toplevel):
 
 def pedir_input(parent: tk.Tk | tk.Toplevel, titulo: str, mensagem: str, valor_inicial: str = "",
                 validar_nome: bool = True) -> str | None:
-    from core.services import validar_entrada_nome
+    from core.services import validar_entrada_nome, validar_nome_completo
     t = TEMAS["default"]
     bg, fg, field = t["bg"], t["fg"], t["field"]
     win = tk.Toplevel(parent)
     win.title(titulo)
     win.configure(bg=bg)
-    setup_dialog(win, parent, min_width=300, min_height=100, escape_close=True)
+    setup_dialog(win, parent, min_width=320, min_height=120, escape_close=True)
 
     tk.Label(win, text=mensagem, bg=bg, fg=fg).pack(padx=10, pady=(10, 0))
 
     entry = tk.Entry(win, bd=0, highlightthickness=0, bg=field, fg=fg)
-    entry.pack(padx=10, pady=5)
+    entry.pack(padx=10, pady=(5, 2))
     if valor_inicial:
         entry.insert(0, valor_inicial)
         entry.select_range(0, tk.END)
@@ -267,10 +267,26 @@ def pedir_input(parent: tk.Tk | tk.Toplevel, titulo: str, mensagem: str, valor_i
         vcmd = (win.register(validar_entrada_nome), "%P")
         entry.configure(validate="key", validatecommand=vcmd)
 
+    lbl_erro = tk.Label(win, text="", bg=bg, fg="#E05A47", font=("Segoe UI", 9, "bold"))
+    lbl_erro.pack(padx=10, pady=(0, 4))
+
+    def _limpar_erro(*_):
+        if lbl_erro.winfo_exists() and lbl_erro.cget("text"):
+            lbl_erro.configure(text="")
+
+    entry.bind("<KeyRelease>", _limpar_erro, add="+")
+
     resultado = {"valor": None}
 
     def confirmar():
-        resultado["valor"] = entry.get().strip() or None
+        val = entry.get().strip()
+        if validar_nome:
+            valido, erro = validar_nome_completo(val)
+            if not valido:
+                lbl_erro.configure(text=erro)
+                entry.focus_set()
+                return "break"
+        resultado["valor"] = val or None
         win.destroy()
 
     entry.bind("<Return>", lambda _: confirmar())
@@ -285,18 +301,23 @@ def pedir_input(parent: tk.Tk | tk.Toplevel, titulo: str, mensagem: str, valor_i
 
 
 def pedir_nome_com_matricula(parent: tk.Tk | tk.Toplevel, matricula: str) -> tuple[str, str] | None:
-    from core.services import validar_entrada_nome
+    from core.services import validar_entrada_nome, validar_matricula_comum, validar_nome_completo
     t = TEMAS["default"]
     bg, fg, field = t["bg"], t["fg"], t["field"]
     win = tk.Toplevel(parent)
     win.title("Confira sua matrícula")
     win.configure(bg=bg)
-    setup_dialog(win, parent, min_width=400, min_height=160,
+    setup_dialog(win, parent, min_width=400, min_height=180,
                  resizable=(False, False), escape_close=True)
+
+    def _validar_mat_key(proposed: str) -> bool:
+        return proposed == "" or (proposed.isascii() and proposed.isdigit() and len(proposed) <= 6)
 
     tk.Label(win, text="Confira sua matrícula", bg=bg, fg=fg,
              font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w", padx=12, pady=(14, 2))
-    entry_mat = tk.Entry(win, width=20, bd=0, highlightthickness=0, bg=field, fg=fg)
+    vcmd_mat = (win.register(_validar_mat_key), "%P")
+    entry_mat = tk.Entry(win, width=20, bd=0, highlightthickness=0, bg=field, fg=fg,
+                         validate="key", validatecommand=vcmd_mat)
     entry_mat.grid(row=0, column=1, padx=12, pady=(14, 2))
     entry_mat.insert(0, matricula)
     entry_mat.select_range(0, tk.END)
@@ -308,15 +329,34 @@ def pedir_nome_com_matricula(parent: tk.Tk | tk.Toplevel, matricula: str) -> tup
                           validate="key", validatecommand=vcmd)
     entry_nome.grid(row=1, column=1, padx=12, pady=(8, 2))
 
+    lbl_erro = tk.Label(win, text="", bg=bg, fg="#E05A47",
+                        font=("Segoe UI", 9, "bold"), anchor="w")
+    lbl_erro.grid(row=2, column=0, columnspan=2, sticky="w", padx=12, pady=(2, 0))
+
+    def _limpar_erro(*_):
+        if lbl_erro.winfo_exists() and lbl_erro.cget("text"):
+            lbl_erro.configure(text="")
+
+    entry_nome.bind("<KeyRelease>", _limpar_erro, add="+")
+    entry_mat.bind("<KeyRelease>", _limpar_erro, add="+")
+
     resultado = {"valor": None}
 
     def confirmar(event=None):
         mat_final = entry_mat.get().strip()
         nome = entry_nome.get().strip()
-        if not mat_final or not nome:
-            return
+        if not validar_matricula_comum(mat_final):
+            lbl_erro.configure(text="A matrícula deve ter exatamente 6 dígitos.")
+            entry_mat.focus_set()
+            return "break"
+        valido, erro_nome = validar_nome_completo(nome)
+        if not valido:
+            lbl_erro.configure(text=erro_nome)
+            entry_nome.focus_set()
+            return "break"
         resultado["valor"] = (nome, mat_final)
         win.destroy()
+        return "break"
 
     entry_mat.bind("<Return>", lambda e: entry_nome.focus())
     entry_nome.bind("<Return>", confirmar)
@@ -324,7 +364,7 @@ def pedir_nome_com_matricula(parent: tk.Tk | tk.Toplevel, matricula: str) -> tup
     win.bind("<KP_Enter>", confirmar)
 
     tk.Button(win, text="Salvar", command=confirmar, bd=0, highlightthickness=0,
-              bg="#35383e", fg=fg).grid(row=2, column=0, columnspan=2, pady=(12, 14))
+              bg="#35383e", fg=fg).grid(row=3, column=0, columnspan=2, pady=(10, 14))
 
     focus_first_field(entry_nome)
     win.wait_window()
@@ -500,9 +540,11 @@ def popup_sem_matricula(parent: tk.Tk | tk.Toplevel) -> tuple[str, str] | None:
     resultado = {"valor": None}
 
     def confirmar(event=None):
+        from core.services import validar_nome_completo
         nome = entry_nome.get().strip()
-        if not nome:
-            lbl_feedback.configure(text="Informe o nome para continuar.", fg="#E05A47")
+        valido, erro_nome = validar_nome_completo(nome)
+        if not valido:
+            lbl_feedback.configure(text=erro_nome, fg="#E05A47")
             entry_nome.focus_set()
             return "break"
         resultado["valor"] = (nome, var_tipo.get())
@@ -1507,17 +1549,32 @@ def abrir_form_edicao(parent, rid: int, on_success_callback=None):
         ("Saída (HH:MM)",       saida or ""),
         ("Máquina",             "ML" if str(maquina).startswith("ML-") else (maquina or "")),
     ]
-    from core.services import validar_entrada_nome
+    from core.services import formatar_maquina_edicao, validar_entrada_nome, validar_nome_completo
     vcmd_nome = (win.register(validar_entrada_nome), "%P")
-    for i, (label, valor) in enumerate(defs):
-        tk.Label(win, text=label, bg=bg, fg=fg).grid(row=i, column=0, sticky="w", padx=10, pady=4)
+    lbl_nome_err = None
+    row_idx = 0
+    for label, valor in defs:
+        tk.Label(win, text=label, bg=bg, fg=fg).grid(row=row_idx, column=0, sticky="w", padx=10, pady=4)
         e = tk.Entry(win, width=20, bd=0, highlightthickness=0, bg=field, fg=fg)
         e.insert(0, valor)
         if label == "Nome":
             e.configure(validate="key", validatecommand=vcmd_nome)
-        e.grid(row=i, column=1, padx=10, pady=4)
+        e.grid(row=row_idx, column=1, padx=10, pady=4)
         campos[label] = e
         ordem_campos.append(e)
+        row_idx += 1
+        if label == "Nome":
+            # Linha dedicada sem Entry para preservar compatibilidade com busca por row no grid.
+            lbl_nome_err = tk.Label(win, text="", bg=bg, fg="#E05A47",
+                                    font=("Segoe UI", 9, "bold"), anchor="w")
+            lbl_nome_err.grid(row=row_idx, column=1, sticky="w", padx=10, pady=(0, 2))
+            row_idx += 1
+
+    def _limpar_erro_nome(*_):
+        if lbl_nome_err is not None and lbl_nome_err.winfo_exists() and lbl_nome_err.cget("text"):
+            lbl_nome_err.configure(text="")
+
+    campos["Nome"].bind("<KeyRelease>", _limpar_erro_nome, add="+")
 
     def format_hora_on_save(valor):
         """Format hora on save/focus-out: accepts 1-4 digits or HH:MM."""
@@ -1535,14 +1592,8 @@ def abrir_form_edicao(parent, rid: int, on_success_callback=None):
         return valor
 
     def format_maquina_on_save(valor):
-        """Pad single digit machine number only on save/focus-out."""
-        if not valor:
-            return valor
-        # Extract only digits
-        nums = "".join(c for c in valor if c.isdigit())
-        if len(nums) == 1:
-            return nums.zfill(2)
-        return valor
+        """Format machine identifier preserving ML and ML-X slots."""
+        return formatar_maquina_edicao(valor)
 
     def focus_proximo(event):
         atual = ordem_campos.index(event.widget)
@@ -1598,6 +1649,20 @@ def abrir_form_edicao(parent, rid: int, on_success_callback=None):
             campo.bind("<KeyRelease>", on_click_move)
             campo.bind("<BackSpace>", clear_hora_on_backspace)
 
+    format_jobs: list[str] = []
+
+    def _cancel_format_jobs(event=None):
+        if event is not None and event.widget is not win:
+            return
+        for jid in list(format_jobs):
+            try:
+                win.after_cancel(jid)
+            except (tk.TclError, ValueError):
+                pass
+        format_jobs.clear()
+
+    win.bind("<Destroy>", _cancel_format_jobs, add="+")
+
     def format_fields_on_focus_out(event):
         """Format hora and maquina fields when they lose focus."""
         widget = event.widget
@@ -1606,18 +1671,22 @@ def abrir_form_edicao(parent, rid: int, on_success_callback=None):
             return
         # Use after to ensure the widget has lost focus
         def aplicar_formatacao():
-            if not widget.winfo_ismapped():
+            try:
+                if not win.winfo_exists() or not widget.winfo_exists() or not widget.winfo_ismapped():
+                    return
+                if widget == campos["Entrada (HH:MM)"]:
+                    widget.delete(0, tk.END)
+                    widget.insert(0, format_hora_on_save(valor))
+                elif widget == campos["Saída (HH:MM)"]:
+                    widget.delete(0, tk.END)
+                    widget.insert(0, format_hora_on_save(valor))
+                elif widget == campos["Máquina"]:
+                    widget.delete(0, tk.END)
+                    widget.insert(0, format_maquina_on_save(valor))
+            except tk.TclError:
                 return
-            if widget == campos["Entrada (HH:MM)"]:
-                widget.delete(0, tk.END)
-                widget.insert(0, format_hora_on_save(valor))
-            elif widget == campos["Saída (HH:MM)"]:
-                widget.delete(0, tk.END)
-                widget.insert(0, format_hora_on_save(valor))
-            elif widget == campos["Máquina"]:
-                widget.delete(0, tk.END)
-                widget.insert(0, format_maquina_on_save(valor))
-        win.after(10, aplicar_formatacao)
+        if win.winfo_exists():
+            format_jobs.append(win.after(10, aplicar_formatacao))
 
     # Bind focus-out formatting
     for label in ["Entrada (HH:MM)", "Saída (HH:MM)", "Máquina"]:
@@ -1665,6 +1734,13 @@ def abrir_form_edicao(parent, rid: int, on_success_callback=None):
         campos["Data (DD/MM/AAAA)"].delete(0, tk.END)
         campos["Data (DD/MM/AAAA)"].insert(0, nova_data)
         novo_nome = campos["Nome"].get().strip()
+        valido_nome, erro_nome = validar_nome_completo(novo_nome)
+        if not valido_nome:
+            if lbl_nome_err is not None and lbl_nome_err.winfo_exists():
+                lbl_nome_err.configure(text=erro_nome)
+            campos["Nome"].focus_set()
+            return
+        _limpar_erro_nome()
         from core import services as _services
         try:
             undo_payload = {
@@ -1693,7 +1769,7 @@ def abrir_form_edicao(parent, rid: int, on_success_callback=None):
     select_btn = "#35383e"  # Slightly darker than select
     btn_salvar = tk.Button(win, text="Salvar", command=salvar, bd=0, highlightthickness=0,
               bg=select_btn, fg=t["fg"])
-    btn_salvar.grid(row=len(defs), column=0, columnspan=2, pady=10)
+    btn_salvar.grid(row=row_idx, column=0, columnspan=2, pady=10)
     focus_first_field(campos["Nome"])
     for campo in ordem_campos:
         bind_enter_to_button(campo, btn_salvar)

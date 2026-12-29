@@ -1,4 +1,5 @@
 import argparse
+import json
 import logging
 import queue
 import tkinter as tk
@@ -41,6 +42,7 @@ class AppController:
         self._ota_apply_in_progress = False
         self._sheets_boot_job = None
         self._sheets_boot_queue = None
+        self.layout_fallback_error: str | None = None
 
         try:
             self.root.bind("<Destroy>", self._on_root_destroy, add="+")
@@ -149,18 +151,19 @@ class AppController:
         self.mode = new_mode
         self.config = load_config()
         
-        # Save to config so it persists on restart
-        if self.config.get("modo_ui") != self.mode:
+        if self.mode == "kiosk":
+            self.setup_kiosk()
+        else:
+            self.setup_dashboard()
+
+        # Persist modo_ui somente se o modo solicitado abriu de fato (fallback por layout
+        # corrompido não deve sobrescrever a preferência salva do operador).
+        if self.mode == new_mode and self.config.get("modo_ui") != self.mode:
             self.config["modo_ui"] = self.mode
             try:
                 save_config(self.config)
             except ConfigWriteBlockedError as e:
                 logging.getLogger(__name__).error("Gravação de modo_ui bloqueada: %s", e)
-            
-        if self.mode == "kiosk":
-            self.setup_kiosk()
-        else:
-            self.setup_dashboard()
             
     def setup_kiosk(self):
         from core.config import TEMAS
@@ -189,13 +192,38 @@ class AppController:
             _maximize()
             self.root.unbind("<Escape>")
         
-        self.current_app = KioskFrame(
-            self.root,
-            on_switch_mode=lambda: self.switch_mode("dashboard"),
-            config=self.config,
-            on_sheets_activity=self.ensure_sheets_poller,
-        )
-        self.current_app.pack(fill="both", expand=True)
+        try:
+            self.current_app = KioskFrame(
+                self.root,
+                on_switch_mode=lambda: self.switch_mode("dashboard"),
+                config=self.config,
+                on_sheets_activity=self.ensure_sheets_poller,
+            )
+            self.current_app.pack(fill="both", expand=True)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
+            for widget in self.root.winfo_children():
+                try:
+                    widget.destroy()
+                except Exception:
+                    pass
+            self.current_app = None
+            self.layout_fallback_error = str(exc)
+            logging.getLogger(__name__).error(
+                "Falha ao carregar layout do Kiosk; abrindo Dashboard: %s", exc
+            )
+            self.mode = "dashboard"
+            self.setup_dashboard()
+            msg = f"Layout do Totem indisponível: abrindo Dashboard ({exc})"
+            if self.current_app and hasattr(self.current_app, "status"):
+                self.current_app.status(msg, erro=True)
+            try:
+                from ui.dialogs import mostrar_toast
+                mostrar_toast(self.root, msg, duration=7000)
+            except Exception:
+                pass
+            return
+
+        self.layout_fallback_error = None
 
         if self.ota_info and self.ota_info.get("disponivel"):
             self.current_app.registrar_ota_disponivel(self.ota_info, on_trigger_ota=self._trigger_ota)
@@ -268,11 +296,8 @@ class AppController:
         from ui.app_window import App
         
         self.root.title("LabCTRL — Dashboard")
-        tema = self.config.get("tema", "claro")
-        try:
-            bg = TEMAS[tema]["bg"]
-        except KeyError:
-            bg = "#F5F6FA"
+        tema = self.config.get("tema", "default")
+        bg = TEMAS.get(tema, TEMAS["default"])["bg"]
         self.root.configure(bg=bg)
         self.root.geometry("1024x768")
         self.root.attributes("-fullscreen", False)
@@ -338,13 +363,20 @@ class AppController:
         self._bolsista_job = None
         if not self._root_exists():
             return
-        from ui.dialogs import popup_selecionar_bolsista
-        popup_selecionar_bolsista(self.root, self.config)
-        if self.current_app:
-            if hasattr(self.current_app, "atualizar_pill_bolsista"):
-                self.current_app.atualizar_pill_bolsista()
-            elif hasattr(self.current_app, "atualizar_bolsista_ui"):
-                self.current_app.atualizar_bolsista_ui()
+        cur = self.current_app
+        if cur and hasattr(cur, "pause_deadline"):
+            cur.pause_deadline()
+        try:
+            from ui.dialogs import popup_selecionar_bolsista
+            popup_selecionar_bolsista(self.root, self.config)
+            if self.current_app:
+                if hasattr(self.current_app, "atualizar_pill_bolsista"):
+                    self.current_app.atualizar_pill_bolsista()
+                elif hasattr(self.current_app, "atualizar_bolsista_ui"):
+                    self.current_app.atualizar_bolsista_ui()
+        finally:
+            if cur and hasattr(cur, "resume_deadline") and not getattr(cur, "_destroyed", False):
+                cur.resume_deadline(reset=True)
 
     def _trigger_ota(self):
         if not self.ota_info or not self.ota_info.get("disponivel"):
@@ -352,9 +384,14 @@ class AppController:
         if self._ota_apply_in_progress:
             return
         self._ota_apply_in_progress = True
+        cur = self.current_app
+        if cur and hasattr(cur, "pause_deadline"):
+            cur.pause_deadline()
 
         def _on_apply_done(_res):
             self._ota_apply_in_progress = False
+            if cur and hasattr(cur, "resume_deadline") and not getattr(cur, "_destroyed", False):
+                cur.resume_deadline(reset=True)
 
         from ui.dialogs import executar_fluxo_ota_ui
         try:
@@ -366,8 +403,12 @@ class AppController:
             )
             if handle is None:
                 self._ota_apply_in_progress = False
+                if cur and hasattr(cur, "resume_deadline") and not getattr(cur, "_destroyed", False):
+                    cur.resume_deadline(reset=True)
         except Exception:
             self._ota_apply_in_progress = False
+            if cur and hasattr(cur, "resume_deadline") and not getattr(cur, "_destroyed", False):
+                cur.resume_deadline(reset=True)
             raise
 
     def _on_ota_result(self, info_ota):

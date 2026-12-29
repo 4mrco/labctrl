@@ -199,6 +199,12 @@ class IsolatedProfile:
             self._stack.enter_context(
                 mock.patch.object(core_services, "agora", self.clock)
             )
+            for mod_name in ("ui.kiosk", "ui.app_window", "ui.dialogs"):
+                mod = sys.modules.get(mod_name)
+                if mod is not None and hasattr(mod, "agora"):
+                    self._stack.enter_context(
+                        mock.patch.object(mod, "agora", self.clock)
+                    )
 
         core_services.resetar_estado_config_runtime()
 
@@ -216,6 +222,11 @@ class IsolatedProfile:
             if self._stack is not None:
                 self._stack.close()
                 self._stack = None
+            if self.clock is not None:
+                for mod_name in ("ui.kiosk", "ui.app_window", "ui.dialogs"):
+                    mod = sys.modules.get(mod_name)
+                    if mod is not None and getattr(mod, "agora", None) is self.clock:
+                        setattr(mod, "agora", core_services.agora)
             if self.root is not None and self.root.exists():
                 _restore_tree_permissions(self.root)
                 shutil.rmtree(self.root, ignore_errors=True)

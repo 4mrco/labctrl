@@ -33,7 +33,7 @@ from core.services import (
     processar_entrada_com_despejo, registrar_defeito_maquina,
     resolver_defeito_maquina, reverter_acao, ReaberturaBloqueadaError,
     RestauracaoConflitoError, UndoObsoletoError, save_config,
-    validar_entrada_nome, verificar_alerta_turno, verificar_e_executar_backups,
+    validar_entrada_nome, validar_nome_completo, verificar_alerta_turno, verificar_e_executar_backups,
     encerrar_ativos_fechamento, disparar_sync_sheets_async,
     registrar_sucesso_sync_sheets, verificar_pendencia_sheets_mes_anterior,
     inicializar_data_observada, obter_ultima_data_observada, verificar_virada_dia_orfaos,
@@ -114,20 +114,8 @@ STEP_NAMES = ("Matrícula", "Nome", "Local")
 DIAS = ["Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira",
         "Sexta-feira", "Sábado", "Domingo"]
 
-# ── Planta Física (Carregada via layouts/<layout>.json e escalada 1.1x) ──
-_LAYOUT_NAME = load_config().get("layout", "lab_informatica")
-_LAYOUT = load_layout(_LAYOUT_NAME)
+# ── Planta Física (carregada em KioskFrame.__init__ via layouts/<layout>.json, escala 1.1x) ──
 _S = 1.1
-CANVAS_W = int(_LAYOUT["width"] * _S)
-CANVAS_H = int(_LAYOUT["height"] * _S)
-_tw, _th = _LAYOUT["table_size"]
-TABLE_W, TABLE_H = int(_tw * _S), int(_th * _S)
-TABLES = [(int(x * _S), int(y * _S)) for x, y in _LAYOUT["tables"]]
-DESK_POLY = tuple(int(v * _S) for v in _LAYOUT["desk_poly"])
-BOLSISTA_POS = (int(_LAYOUT["bolsista_pos"][0] * _S), int(_LAYOUT["bolsista_pos"][1] * _S))
-PCS = {label: (int(pos[0] * _S), int(pos[1] * _S)) for label, pos in _LAYOUT["pcs"].items()}
-ML_SLOTS = {label: (int(pos[0] * _S), int(pos[1] * _S)) for label, pos in _LAYOUT["ml_slots"].items()}
-MACHINES = {**PCS, **ML_SLOTS}
 
 HIT_R = 30            # hitbox de toque (60x60px, spec §7)
 BADGE_R = 9           # Ø 18px
@@ -141,7 +129,7 @@ IDLE, NAME, AWAITING, PANEL, BUSY, REPORT_SELECT = (
 )
 _STEP_OF_STATE = {IDLE: 0, NAME: 1, AWAITING: 2, PANEL: -1, REPORT_SELECT: -1}   # BUSY mantém o passo
 
-SLOT_H = 56
+SLOT_H = 68
 ANIM_STEPS = 8
 ANIM_MS = 20
 
@@ -166,10 +154,12 @@ def _mix(c1: str, c2: str, t: float) -> str:
 
 
 class KioskFrame(tk.Frame):
-    def __init__(self, parent, on_switch_mode=None, config=None, on_sheets_activity=None):
+    def __init__(self, parent, on_switch_mode=None, config=None, on_sheets_activity=None, layout_data=None):
         self.on_switch_mode = on_switch_mode
         self._on_sheets_activity = on_sheets_activity
         self.config = config if config is not None else load_config()
+        # Carrega e valida a planta ANTES de criar o Frame Tk para não vazar widgets em erro.
+        self._init_layout(layout_data)
         self._clock_initial_tick = True
         super().__init__(parent, bg=BG)
         self._ff = _pick_font_family()
@@ -183,6 +173,9 @@ class KioskFrame(tk.Frame):
         self._panel_defect_had_occupants: bool = False
         self._destroyed: bool = False
         self._deadline = 0.0
+        self._deadline_duration = float(IDLE_TIMEOUT_S)
+        self._deadline_paused = False
+        self._deadline_remaining = float(IDLE_TIMEOUT_S)
         self._on_expire = None
         self._clock_job = None
         self._deadline_job = None
@@ -238,6 +231,37 @@ class KioskFrame(tk.Frame):
         # setup_dialog() chama parent._from_dialog() ao fechar modais;
         # Kiosk expõe seu próprio handler de retorno de foco.
         top._from_dialog = self._return_focus_to_matricula
+
+    def _init_layout(self, layout_data: dict | None = None) -> None:
+        if layout_data is None:
+            layout_name = self.config.get("layout", "lab_informatica") if isinstance(self.config, dict) else "lab_informatica"
+            layout_data = load_layout(layout_name)
+        self._layout_data = layout_data
+        self._canvas_w = int(layout_data["width"] * _S)
+        self._canvas_h = int(layout_data["height"] * _S)
+        tw, th = layout_data["table_size"]
+        self._table_w = int(tw * _S)
+        self._table_h = int(th * _S)
+        self._tables = [(int(x * _S), int(y * _S)) for x, y in layout_data["tables"]]
+        self._desk_poly = tuple(int(v * _S) for v in layout_data["desk_poly"])
+        self._bolsista_pos = (
+            int(layout_data["bolsista_pos"][0] * _S),
+            int(layout_data["bolsista_pos"][1] * _S),
+        )
+        self._pcs = {
+            label: (int(pos[0] * _S), int(pos[1] * _S))
+            for label, pos in layout_data["pcs"].items()
+        }
+        self._ml_slots = {
+            label: (int(pos[0] * _S), int(pos[1] * _S))
+            for label, pos in layout_data["ml_slots"].items()
+        }
+        self._machines = {**self._pcs, **self._ml_slots}
+
+    def _get_layout_attr(self, attr: str):
+        if not hasattr(self, attr):
+            self._init_layout()
+        return getattr(self, attr)
 
     # ── UI ────────────────────────────────────────────────────────────────
 
@@ -386,10 +410,12 @@ class KioskFrame(tk.Frame):
         self._slot_box.pack(fill="x")
 
         self._name_inner = tk.Frame(self._slot_box, bg=BG)
-        tk.Label(self._name_inner, text="Insira seu nome:", bg=BG, fg=FG,
+        name_row = tk.Frame(self._name_inner, bg=BG)
+        name_row.pack()
+        tk.Label(name_row, text="Insira seu nome:", bg=BG, fg=FG,
                  font=self._f(12, "bold")).pack(side="left")
         nvcmd = (self.register(validar_entrada_nome), "%P")
-        self._name_entry = tk.Entry(self._name_inner, width=28, bd=0, highlightthickness=0,
+        self._name_entry = tk.Entry(name_row, width=28, bd=0, highlightthickness=0,
                                     bg=FIELD, fg=FG, insertbackground=FG,
                                     font=self._f(16), validate="key",
                                     validatecommand=nvcmd)
@@ -397,9 +423,13 @@ class KioskFrame(tk.Frame):
         self._name_entry.bind("<Return>", lambda e: [self._on_name_saved(), "break"][1])
         self._name_entry.bind("<KP_Enter>", lambda e: [self._on_name_saved(), "break"][1])
         self._name_entry.bind("<BackSpace>", self._on_name_backspace)
-        self._btn_name = self._make_button(self._name_inner, "Salvar", self._on_name_saved,
+        self._name_entry.bind("<KeyRelease>", self._clear_name_error, add="+")
+        self._btn_name = self._make_button(name_row, "Salvar", self._on_name_saved,
                                            width=8, pady=6)
         self._btn_name.pack(side="left")
+        self._lbl_name_err = tk.Label(self._name_inner, text="", bg=BG, fg="#FF8A80",
+                                      font=self._f(10, "bold"))
+        self._lbl_name_err.pack(pady=(2, 0))
 
         self._panel_inner = tk.Frame(self._slot_box, bg=BG)
 
@@ -446,7 +476,8 @@ class KioskFrame(tk.Frame):
         # CENTRO
         middle = tk.Frame(self, bg=BG)
         middle.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(middle, width=CANVAS_W, height=CANVAS_H,
+        self.canvas = tk.Canvas(middle, width=self._get_layout_attr("_canvas_w"),
+                                height=self._get_layout_attr("_canvas_h"),
                                 bg=BG, highlightthickness=0)
         self.canvas.pack(expand=True)
         self.canvas.bind("<Motion>", self._on_motion)
@@ -501,11 +532,52 @@ class KioskFrame(tk.Frame):
             self._lbl_turno_ind.config(fg=TXT_SEC)
             self._pill_frame.config(highlightbackground=OUTLINE)
 
+    def _has_blocking_modal_open(self) -> bool:
+        try:
+            top = self.winfo_toplevel()
+            if top.grab_current() is not None:
+                return True
+            for child in top.winfo_children():
+                if isinstance(child, tk.Toplevel) and child.winfo_exists():
+                    try:
+                        if not child.overrideredirect():
+                            return True
+                    except tk.TclError:
+                        return True
+        except (tk.TclError, AttributeError):
+            pass
+        return False
+
+    def pause_deadline(self):
+        if self._deadline_job:
+            try:
+                self.after_cancel(self._deadline_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._deadline_job = None
+        if self._on_expire is not None:
+            self._deadline_paused = True
+            self._deadline_remaining = max(0.0, self._deadline - time.monotonic())
+
+    def resume_deadline(self, reset: bool = True):
+        if not self._deadline_paused:
+            return
+        self._deadline_paused = False
+        if self._on_expire is None or getattr(self, "_destroyed", False):
+            return
+        dur = self._deadline_duration if reset else max(1.0, self._deadline_remaining)
+        self._deadline = time.monotonic() + dur
+        self._tick_deadline()
+
     def _on_pill_click(self, event=None):
-        escolhido = popup_selecionar_bolsista(self.winfo_toplevel(), self.config)
-        if escolhido:
-            self._turno_blink_on = False
-            self.atualizar_pill_bolsista()
+        self.pause_deadline()
+        try:
+            escolhido = popup_selecionar_bolsista(self.winfo_toplevel(), self.config)
+            if escolhido:
+                self._turno_blink_on = False
+                self.atualizar_pill_bolsista()
+        finally:
+            self.resume_deadline(reset=True)
         return "break"
 
     def registrar_ota_disponivel(self, info_ota: dict, on_trigger_ota=None):
@@ -513,12 +585,20 @@ class KioskFrame(tk.Frame):
         if not self._ota_menu_added and info_ota and info_ota.get("disponivel"):
             self._ota_menu_added = True
             v_nova = info_ota.get("versao_nova", "")
+
+            def _open_ota_dialog():
+                self.pause_deadline()
+                try:
+                    dialog_atualizacao_disponivel(
+                        self.winfo_toplevel(), info_ota, self.config, on_confirm_update=on_trigger_ota
+                    )
+                finally:
+                    self.resume_deadline(reset=True)
+
             self.menu_options.add_separator()
             self.menu_options.add_command(
                 label=f"Atualizar LabCTRL (v{v_nova})",
-                command=lambda: dialog_atualizacao_disponivel(
-                    self.winfo_toplevel(), info_ota, self.config, on_confirm_update=on_trigger_ota
-                ),
+                command=_open_ota_dialog,
             )
 
     # ── Clock ─────────────────────────────────────────────────────────────
@@ -671,16 +751,35 @@ class KioskFrame(tk.Frame):
 
     def _start_deadline(self, on_expire, seconds: float | None = None):
         self._stop_deadline()
-        self._deadline = time.monotonic() + (seconds if seconds is not None else IDLE_TIMEOUT_S)
+        dur = float(seconds if seconds is not None else IDLE_TIMEOUT_S)
+        self._deadline_duration = dur
+        self._deadline_remaining = dur
+        self._deadline_paused = False
+        self._deadline = time.monotonic() + dur
         self._on_expire = on_expire
         self._tick_deadline()
 
     def _stop_deadline(self):
+        self._deadline_paused = False
         if self._deadline_job:
             self.after_cancel(self._deadline_job)
             self._deadline_job = None
 
     def _tick_deadline(self):
+        if self._deadline_job:
+            try:
+                self.after_cancel(self._deadline_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._deadline_job = None
+        if getattr(self, "_destroyed", False) or not self.winfo_exists():
+            return
+        if getattr(self, "_deadline_paused", False):
+            return
+        if self._has_blocking_modal_open():
+            self._deadline = time.monotonic() + getattr(self, "_deadline_duration", IDLE_TIMEOUT_S)
+            self._deadline_job = self.after(250, self._tick_deadline)
+            return
         rem = self._deadline - time.monotonic()
         if rem <= 0:
             self._deadline_job = None
@@ -712,6 +811,10 @@ class KioskFrame(tk.Frame):
         return True
 
     def _on_entry_click(self, event=None):
+        if self._state == AWAITING:
+            self._entry.config(state="readonly")
+            self._entry.focus_set()
+            return
         if self._state in (PANEL, REPORT_SELECT):
             self._reset()
         elif self._state == NAME:
@@ -752,6 +855,7 @@ class KioskFrame(tk.Frame):
         self._pending = None
         self._set_state(IDLE)
         self._set_feedback(IDLE_MSG, "idle")
+        self._entry.config(state="normal")
         mat = self._entry.get()
         if len(mat) == 6:
             self._entry.delete(len(mat) - 1, "end")
@@ -860,7 +964,7 @@ class KioskFrame(tk.Frame):
             occ.setdefault(maq, []).append((nome, mat or "", rid))
         # Compatibilidade: registros genéricos "ML" preenchem slots livres sequencialmente
         generic = occ.pop("ML", [])
-        for label in ML_SLOTS:
+        for label in self._get_layout_attr("_ml_slots"):
             if generic and label not in occ:
                 occ[label] = [generic.pop(0)]
         self._occupants = occ
@@ -882,28 +986,31 @@ class KioskFrame(tk.Frame):
         self._circles.clear()
         self._hover_machine = None
 
-        c.create_polygon(*DESK_POLY, fill=_mix(DIM_DESK, DESK_CLR, t),
+        c.create_polygon(*self._get_layout_attr("_desk_poly"), fill=_mix(DIM_DESK, DESK_CLR, t),
                          outline=_mix(DIM_OUTLINE, OUTLINE, t), width=1)
-        bx, by = BOLSISTA_POS
+        bx, by = self._get_layout_attr("_bolsista_pos")
         c.create_rectangle(bx - 15, by - 15, bx + 15, by + 15,
                            fill=_mix(DIM_BOLS, BOLS_CLR, t),
                            outline=_mix(DIM_OUTLINE, OUTLINE, t), width=2)
 
-        for tx, ty in TABLES:
-            c.create_rectangle(tx, ty, tx + TABLE_W, ty + TABLE_H,
+        table_w = self._get_layout_attr("_table_w")
+        table_h = self._get_layout_attr("_table_h")
+        for tx, ty in self._get_layout_attr("_tables"):
+            c.create_rectangle(tx, ty, tx + table_w, ty + table_h,
                                fill=_mix(DIM_TABLE, FIELD, t),
                                outline=_mix(DIM_OUTLINE, OUTLINE, t), width=1)
 
         self._draw_legend()
 
-        for label, (cx, cy) in PCS.items():
+        for label, (cx, cy) in self._get_layout_attr("_pcs").items():
             self._draw_machine(label, label, cx, cy, MACHINE_R, PC_FREE, PC_OCCUPIED, PC_FREE_RING)
-        for label, (cx, cy) in ML_SLOTS.items():
+        for label, (cx, cy) in self._get_layout_attr("_ml_slots").items():
             self._draw_machine(label, "ML", cx, cy, MACHINE_R, ML_FREE, ML_OCCUPIED, ML_FREE_RING)
 
         # Badges por último (acima dos círculos)
+        machines = self._get_layout_attr("_machines")
         for label, people in self._occupants.items():
-            pos = MACHINES.get(label)
+            pos = machines.get(label)
             if pos and people:
                 self._draw_badge(label, pos[0], pos[1], len(people))
 
@@ -934,7 +1041,7 @@ class KioskFrame(tk.Frame):
         if has_defect:
             fill = _mix(DIM_DEFECT_FILL, DEFECT_FILL, t)
             outline = _mix(DIM_DEFECT_RING, DEFECT_RING, t)
-        elif self._state == REPORT_SELECT and label in MACHINES:
+        elif self._state == REPORT_SELECT and label in self._get_layout_attr("_machines"):
             fill = _mix(DIM_FREE, REPORT_SELECT_FILL, t)
             outline = _mix(DIM_FREE_RING, REPORT_SELECT_RING, t)
         elif occupied:
@@ -944,7 +1051,7 @@ class KioskFrame(tk.Frame):
             fill = _mix(DIM_FREE, free_fill, t)
             outline = _mix(DIM_FREE_RING, free_ring, t)
         width = 2 if (occupied and not has_defect and self._state != REPORT_SELECT) else 3
-        if not occupied or has_defect or (self._state == REPORT_SELECT and label in MACHINES):
+        if not occupied or has_defect or (self._state == REPORT_SELECT and label in self._get_layout_attr("_machines")):
             c.create_oval(*_bbox(cx, cy, r + 4), fill="", outline=outline, width=1)
         oval = c.create_oval(*_bbox(cx, cy, r), fill=fill, outline=outline, width=width)
         c.create_text(cx, cy, text=text, fill=_mix(DIM_TEXT, FG, t), font=self._f(10, "bold"))
@@ -964,7 +1071,7 @@ class KioskFrame(tk.Frame):
     def _machine_at(self, x, y) -> str | None:
         """Máquina mais próxima dentro do raio de toque (HIT_R), ou None."""
         best, best_d = None, HIT_R
-        for label, (cx, cy) in MACHINES.items():
+        for label, (cx, cy) in self._get_layout_attr("_machines").items():
             d = math.hypot(x - cx, y - cy)
             if d <= best_d:
                 best, best_d = label, d
@@ -978,7 +1085,7 @@ class KioskFrame(tk.Frame):
         if self._state == AWAITING:
             return True
         if self._state == REPORT_SELECT:
-            return label in MACHINES
+            return label in self._get_layout_attr("_machines")
         # Em repouso: máquina com ocupante(s) ou com defeito → clique abre painel
         return self._state == IDLE and (bool(self._occupants.get(label)) or self._has_defect(label))
 
@@ -1024,9 +1131,9 @@ class KioskFrame(tk.Frame):
         title_txt = f"{'Mesa Livre' if label.startswith('ML') else 'PC ' + label} — {n} Ocupante{'s' if n != 1 else ''}"
         h = 40 + (26 if motivo_defeito else 0) + 52 * len(shown) + (22 if extra > 0 else 0)
 
-        cx, cy = MACHINES[label]
+        cx, cy = self._get_layout_attr("_machines")[label]
         x0 = cx + 15
-        if x0 + CARD_W > CANVAS_W:        # inversão: abre para a esquerda
+        if x0 + CARD_W > self._get_layout_attr("_canvas_w"):        # inversão: abre para a esquerda
             x0 = cx - 15 - CARD_W
         y0 = max(2, cy - 15 - h)
         x1, y1 = x0 + CARD_W, y0 + h
@@ -1101,7 +1208,30 @@ class KioskFrame(tk.Frame):
         self._undo_action = None
         self._apply_buttons()
 
+    def _deve_ignorar_ctrl_z(self, event) -> bool:
+        if event is None:
+            return False
+        if self._has_blocking_modal_open():
+            return True
+        try:
+            top = self.winfo_toplevel()
+            focused = top.focus_get()
+            if focused is None:
+                focused = getattr(event, "widget", None)
+            if focused is not None:
+                if focused.winfo_toplevel() is not top:
+                    return True
+                if focused.winfo_class() in (
+                    "Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox"
+                ):
+                    return True
+        except (tk.TclError, AttributeError):
+            pass
+        return False
+
     def _desfazer(self, event=None):
+        if self._deve_ignorar_ctrl_z(event):
+            return None
         if self._state != IDLE or not self._undo_action:
             return "break" if event else None
         try:
@@ -1182,11 +1312,17 @@ class KioskFrame(tk.Frame):
 
     # ── Aluno desconhecido: nome inline ───────────────────────────────────
 
+    def _clear_name_error(self, event=None):
+        lbl = getattr(self, "_lbl_name_err", None)
+        if lbl is not None and lbl.cget("text"):
+            lbl.config(text="")
+
     def _enter_name(self):
         """Matrícula desconhecida: pede o nome inline (linha desliza para baixo)."""
         self._set_state(NAME)
         self._set_feedback("Matrícula não cadastrada. Digite seu nome para continuar.", "active")
         self._name_entry.delete(0, "end")
+        self._clear_name_error()
         self._show_slot("name")
         self._name_entry.focus_set()
         self._start_deadline(self._reset)
@@ -1194,10 +1330,16 @@ class KioskFrame(tk.Frame):
     def _on_name_saved(self):
         if self._state != NAME or not self._pending:
             return
-        nome = normalizar_nome(self._name_entry.get().strip())
-        if not nome:
-            self._flash_feedback("Digite seu nome para continuar.")
+        raw_nome = self._name_entry.get().strip()
+        valido, erro_nome = validar_nome_completo(raw_nome)
+        if not valido:
+            if getattr(self, "_lbl_name_err", None) is not None:
+                self._lbl_name_err.config(text=erro_nome)
+            self._flash_feedback(erro_nome)
+            self._name_entry.focus_set()
             return
+        self._clear_name_error()
+        nome = normalizar_nome(raw_nome)
         mat = self._entry.get().strip()
         if mat == "":
             self._flash_feedback("A matrícula deve ter 6 dígitos.")
@@ -1330,10 +1472,10 @@ class KioskFrame(tk.Frame):
         )
         btn_cancel.pack(side="left", padx=(8, 0))
 
-        self._panel_kind = "eviction"
-        self._panel_machine = machine
-        self._panel_occupant_rids = {rid for _, _, rid in ocupantes}
-        self._panel_defect_had_occupants = False
+        self._panel_kind = "report"
+        self._panel_machine = label
+        self._panel_occupant_rids = set()
+        self._panel_defect_had_occupants = bool(self._occupants.get(label))
         self._show_slot("panel")
         self._set_feedback(f"Selecione o defeito observado em {nome_display}.", "warn")
         self._start_deadline(self._reset, CONFIRM_TIMEOUT_S)
@@ -1405,10 +1547,6 @@ class KioskFrame(tk.Frame):
         )
         btn_cancel.pack(side="left", padx=(8, 0))
 
-        self._panel_kind = "eviction"
-        self._panel_machine = machine
-        self._panel_occupant_rids = {rid for _, _, rid in ocupantes}
-        self._panel_defect_had_occupants = False
         self._show_slot("panel")
         self._set_feedback(texto_defeito, "warn")
         self._start_deadline(cancel_cmd, CONFIRM_TIMEOUT_S)
@@ -1454,7 +1592,7 @@ class KioskFrame(tk.Frame):
         self._panel_occupant_rids = set()
         self._panel_defect_had_occupants = False
         self._set_state(AWAITING)
-        self._entry.config(state="normal")
+        self._entry.config(state="readonly")
         self._entry.focus_set()
         self._set_feedback(self._awaiting_default_msg(), "active")
         self._start_deadline(lambda: self._on_machine_selected(SEM_MAQUINA))
@@ -1462,7 +1600,7 @@ class KioskFrame(tk.Frame):
     def _enter_awaiting(self):
         self._set_state(AWAITING)
         self._awaiting_ready_ts = time.monotonic() + 0.5
-        self._entry.config(state="normal")
+        self._entry.config(state="readonly")
         self._entry.focus_set()                 # teclas de atalho chegam via toplevel
         p = self._pending
         msg = self._awaiting_default_msg()
@@ -1493,7 +1631,7 @@ class KioskFrame(tk.Frame):
         if not label:
             return
         if self._state == REPORT_SELECT:
-            if label in MACHINES:
+            if label in self._get_layout_attr("_machines"):
                 self._open_report_problem_panel(label)
         elif self._state == AWAITING:
             self._on_machine_selected(label)
@@ -1507,19 +1645,21 @@ class KioskFrame(tk.Frame):
 
     def _on_key(self, event):
         """Atalhos (somente AWAITING): M/L → mesa livre, 1-9 → PC, BackSpace → volta para IDLE."""
-        if self._state != AWAITING:
+        if self._state != AWAITING or self._has_blocking_modal_open():
             return
         if event.keysym == "BackSpace":
             self._handle_awaiting_backspace()
             return "break"
         ch = (event.char or "").upper()
         if ch in ("M", "L"):
-            livre = next((s for s in ML_SLOTS if s not in self._occupants), "ML")
+            livre = next((s for s in self._get_layout_attr("_ml_slots") if s not in self._occupants), "ML")
             self._on_machine_selected(livre)
             return "break"
         elif ch.isdigit() and 1 <= int(ch) <= 9:
-            self._on_machine_selected(f"{int(ch):02}")
-            return "break"
+            pc_label = f"{int(ch):02}"
+            if pc_label in self._get_layout_attr("_pcs"):
+                self._on_machine_selected(pc_label)
+                return "break"
 
     def _verificar_relogio(self) -> bool:
         JANELA = 15 * 60
@@ -1646,7 +1786,7 @@ class KioskFrame(tk.Frame):
             self._open_defect_resolution_panel(machine, from_awaiting=True)
             return
 
-        if machine in PCS and not force_share and self._occupants.get(machine):
+        if machine in self._get_layout_attr("_pcs") and not force_share and self._occupants.get(machine):
             self._open_eviction_panel(machine, list(self._occupants[machine]))
             return
 
@@ -1785,6 +1925,7 @@ class KioskFrame(tk.Frame):
         self._entry.config(state="normal")
         self._entry.delete(0, "end")
         self._name_entry.delete(0, "end")
+        self._clear_name_error()
         self._animate_slot(0)
         self._unhighlight()
         self._hover_machine = None

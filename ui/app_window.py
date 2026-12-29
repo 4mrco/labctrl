@@ -2,7 +2,6 @@
 Controle de Laboratório
 """
 
-import sqlite3
 import csv
 import json
 import os
@@ -78,8 +77,13 @@ from core.services import (
     get_month_export_dir,
     agora,
     calcular_tempo,
+    formatar_maquina_edicao,
     mes_anterior,
+    obter_config_idle_dashboard,
+    obter_maquinas_layout,
+    parse_data_br,
     PORTUGUESE_CONNECTORS,
+    validar_matricula_comum,
     normalizar_nome,
     datas_semana_atual,
     gerar_id_servidor,
@@ -155,6 +159,12 @@ class App:
         self._sheets_queue = None
         self._focus_out_bind = None
         self._global_binds: list[tuple[str, str]] = []
+        self._idle_kiosk_job = None
+        self._idle_binds: list[tuple[str, str]] = []
+        self._idle_now = time.monotonic
+        self._idle_last_activity: float = self._idle_now()
+        self._idle_warned_60 = False
+        self._idle_warned_15 = False
         # pilha de undo: lista de dicts {tipo, ...dados para reverter}
         self._undo_stack: list[dict] = []
         # bolsista reminder: {nome: (first_ts, last_ts)} em segundos (time.monotonic)
@@ -175,6 +185,7 @@ class App:
         self._tick_relogio()
         if tem_sync_sheets_ativo():
             self._agendar_poll_sheets()
+        self._reconfigurar_retorno_kiosk()
 
         self.root.protocol("WM_DELETE_WINDOW", self.fechar_aplicacao)
         self._global_binds.clear()
@@ -387,9 +398,10 @@ class App:
         self.entry_matricula.bind("<FocusIn>", lambda e: self._on_entry_focus(e))
         self.entry_matricula.bind("<FocusOut>", lambda e: self._on_entry_focus_out(e))
 
-        # Máquina combobox
+        # Máquina combobox alinhada à planta ativa
+        self._maquinas_layout = obter_maquinas_layout(self.config)
         self.combo_maquina = ttk.Combobox(
-            self.toolbar, values=["-", "ML"] + [f"{i:02}" for i in range(1, 21)],
+            self.toolbar, values=self._maquinas_layout,
             width=6, state="normal",
         )
         self.combo_maquina.set("-")
@@ -533,31 +545,30 @@ class App:
             self.entry_matricula.insert(0, cleaned[:6])
 
     def _validate_maquina(self, event):
-        """Filter maquina input to allow only valid values as user types."""
+        """Filter maquina input to allow only valid values from the active layout."""
         valor = self.combo_maquina.get().upper()
-        valid_values = ["-", "ML"] + [f"{i:02}" for i in range(1, 21)]
-        # Allow valid values or partial input for ML
+        valid_values = getattr(self, "_maquinas_layout", ["-", "ML"] + [f"{i:02}" for i in range(1, 21)])
         if valor in valid_values or valor == "":
             return True
-        if valor.startswith("ML"):
-            return True  # Allow "ML" to be typed
-        # Check if it's a valid number being typed
-        if valor.isdigit():
+        has_ml = "ML" in valid_values
+        if has_ml and valor in ("M", "ML"):
+            return True
+        if has_ml and valor.startswith("ML") and valor[2:].replace("-", "").replace(" ", "").isdigit():
+            return True
+        if valor.isascii() and valor.isdigit():
+            pcs_nums = [int(v) for v in valid_values if v.isascii() and v.isdigit()]
+            max_pc = max(pcs_nums) if pcs_nums else 20
             try:
                 num = int(valor)
-                if 1 <= num <= 20:
-                    return True  # Allow valid machine numbers
+                if 1 <= num <= max_pc:
+                    return True
                 elif num < 1:
-                    self.combo_maquina.set("-")  # Clamp to "-"
+                    self.combo_maquina.set("-")
                 else:
-                    self.combo_maquina.set("20")  # Clamp to "20"
-            except:
+                    self.combo_maquina.set(f"{max_pc:02}")
+            except ValueError:
                 self.combo_maquina.set("-")
-        elif len(valor) > 1 and valor[:-1].isdigit() and valor[-1].isdigit():
-            # Still typing a number, allow it
-            return True
         else:
-            # Invalid input, reset to last valid
             self.combo_maquina.set("-")
         return True
 
@@ -686,6 +697,12 @@ class App:
     def _populate_month_menu(self, meses):
         """Populate the month selection menu with year-grouped submenus."""
         from collections import OrderedDict
+        for child in list(self._month_menu.winfo_children()):
+            if isinstance(child, tk.Menu):
+                try:
+                    child.destroy()
+                except tk.TclError:
+                    pass
         self._month_menu.delete(0, tk.END)
 
         # Group: {"2026": ["Setembro 2026", "Agosto 2026", ...], ...}
@@ -738,6 +755,22 @@ class App:
 
     # ── Ordenação por coluna ─────────────────
 
+    def _aplicar_ordenacao_atual(self):
+        estado = self._sort_state.get("current")
+        if not estado:
+            for c in COL_NAMES:
+                self.tree.heading(c, text=c, command=lambda cc=c: self._ordenar(cc))
+            return
+        col, reverse = estado
+        idx = COL_NAMES.index(col)
+        items = [(self.tree.item(i)["values"][idx] or "", i) for i in self.tree.get_children()]
+        items.sort(key=lambda x: str(x[0]).lower(), reverse=reverse)
+        for order, (_, item) in enumerate(items):
+            self.tree.move(item, "", order)
+        for c in COL_NAMES:
+            arrow = (" ↓" if reverse else " ↑") if c == col else ""
+            self.tree.heading(c, text=c + arrow, command=lambda cc=c: self._ordenar(cc))
+
     def _ordenar(self, col: str, evento=None):
         if not hasattr(self, '_current_month_key') or not self._current_month_key:
             return
@@ -746,27 +779,19 @@ class App:
         if estado and estado[0] == col:
             reverse = not estado[1]
         self._sort_state["current"] = (col, reverse)
+        self._aplicar_ordenacao_atual()
 
-        idx = COL_NAMES.index(col)
-        items = [(self.tree.item(i)["values"][idx] or "", i) for i in self.tree.get_children()]
-        items.sort(key=lambda x: str(x[0]).lower(), reverse=reverse)
-
-        for order, (_, item) in enumerate(items):
-            self.tree.move(item, "", order)
-
-        for c in COL_NAMES:
-            arrow = (" ↓" if reverse else " ↑") if c == col else ""
-            self.tree.heading(c, text=c + arrow,
-                            command=lambda cc=c: self._ordenar(cc))
-
-    # ── Ordenação por coluna ─────────────────
+    # ── Seleção na tabela ────────────────────
 
     def _on_select(self, event=None):
         sel = self.tree.selection()
         if sel:
-            tags = self.tree.item(sel[0])["tags"]
-            status = tags[1] if len(tags) > 1 else ""
-            self.btn_saida.configure(state="normal" if status == "ATIVO" else "disabled")
+            tem_ativo = any(
+                len(self.tree.item(item)["tags"]) > 1
+                and self.tree.item(item)["tags"][1] == "ATIVO"
+                for item in sel
+            )
+            self.btn_saida.configure(state="normal" if tem_ativo else "disabled")
             self.lbl_selecionados.config(text=f"Selecionados: {len(sel)}")
         else:
             self.btn_saida.configure(state="disabled")
@@ -1013,7 +1038,39 @@ class App:
                 pass
             self._bolsista_tooltip_win = None
 
+    def _deve_ignorar_ctrl_z(self, event) -> bool:
+        if event is None:
+            return False
+        try:
+            if self.root.grab_current() is not None:
+                return True
+            for child in self.root.winfo_children():
+                if isinstance(child, tk.Toplevel) and child.winfo_exists():
+                    try:
+                        if not child.overrideredirect():
+                            return True
+                    except tk.TclError:
+                        return True
+            focused = self.root.focus_get()
+            if focused is None:
+                focused = getattr(event, "widget", None)
+            if focused is not None:
+                try:
+                    if focused.winfo_toplevel() is not self.root:
+                        return True
+                    if focused.winfo_class() in (
+                        "Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox"
+                    ):
+                        return True
+                except (tk.TclError, AttributeError):
+                    pass
+        except (tk.TclError, AttributeError):
+            pass
+        return False
+
     def _desfazer(self, event=None):
+        if self._deve_ignorar_ctrl_z(event):
+            return None
         if not self._undo_stack:
             self.status("Nada para desfazer.", erro=True)
             if event: return "break"
@@ -1042,6 +1099,112 @@ class App:
         self._focus_matricula()
         if event: return "break"
 
+    # ── Retorno automático Dashboard → Kiosk ──
+
+    def _on_dashboard_activity(self, event=None):
+        self._idle_last_activity = self._idle_now()
+        self._idle_warned_60 = False
+        self._idle_warned_15 = False
+
+    def _deve_pausar_retorno_kiosk(self) -> bool:
+        try:
+            if self.root.grab_current() is not None:
+                return True
+            for child in self.root.winfo_children():
+                if isinstance(child, tk.Toplevel) and child.winfo_exists():
+                    try:
+                        if not child.overrideredirect():
+                            return True
+                    except tk.TclError:
+                        return True
+            val = self._ph_matricula.get().strip() if hasattr(self, "_ph_matricula") else ""
+            if val and val != "Matrícula":
+                return True
+        except (tk.TclError, AttributeError):
+            pass
+        return False
+
+    def _iniciar_monitor_idle_kiosk(self):
+        if getattr(self, "_destroyed", False) or self.on_switch_mode is None:
+            return
+        ativo, _timeout_s = obter_config_idle_dashboard(self.config)
+        if not ativo:
+            return
+        if not self._idle_binds:
+            for seq in ("<KeyPress>", "<ButtonPress>", "<MouseWheel>", "<Button-4>", "<Button-5>"):
+                try:
+                    fid = self.root.bind(seq, self._on_dashboard_activity, add="+")
+                    self._idle_binds.append((seq, fid))
+                except tk.TclError:
+                    pass
+        if self._idle_kiosk_job is None:
+            try:
+                if self.root.winfo_exists():
+                    self._idle_kiosk_job = self.root.after(1000, self._tick_idle_kiosk)
+            except (tk.TclError, AttributeError):
+                pass
+
+    def _parar_monitor_idle_kiosk(self):
+        if self._idle_kiosk_job:
+            try:
+                self.root.after_cancel(self._idle_kiosk_job)
+            except (tk.TclError, ValueError, AttributeError):
+                pass
+            self._idle_kiosk_job = None
+        for seq, fid in list(self._idle_binds):
+            try:
+                # Filtragem segura da string de binding para não remover callbacks de terceiros.
+                current = self.root.bind(seq)
+                if current and fid:
+                    lines = [ln for ln in current.splitlines() if fid not in ln]
+                    self.root.bind(seq, "\n".join(lines))
+            except (tk.TclError, AttributeError):
+                pass
+        self._idle_binds.clear()
+
+    def _reconfigurar_retorno_kiosk(self):
+        self._parar_monitor_idle_kiosk()
+        self._idle_last_activity = self._idle_now()
+        self._idle_warned_60 = False
+        self._idle_warned_15 = False
+        self._iniciar_monitor_idle_kiosk()
+
+    def _tick_idle_kiosk(self):
+        self._idle_kiosk_job = None
+        if getattr(self, "_destroyed", False) or self.on_switch_mode is None:
+            return
+        ativo, timeout_s = obter_config_idle_dashboard(self.config)
+        if not ativo:
+            return
+        now = self._idle_now()
+        try:
+            if self._deve_pausar_retorno_kiosk():
+                self._idle_last_activity = now
+                self._idle_warned_60 = False
+                self._idle_warned_15 = False
+                return
+            remaining = timeout_s - (now - self._idle_last_activity)
+            if remaining <= 0:
+                self._parar_monitor_idle_kiosk()
+                self.on_switch_mode()
+                return
+            if timeout_s > 15 and remaining <= 15 and not self._idle_warned_15:
+                self._idle_warned_15 = True
+                self._idle_warned_60 = True
+                mostrar_toast(self.root, "Inatividade no Dashboard: voltando ao Totem em 15 segundos.")
+            elif timeout_s > 60 and remaining <= 60 and not self._idle_warned_60:
+                self._idle_warned_60 = True
+                mostrar_toast(self.root, "Inatividade no Dashboard: voltando ao Totem em 1 minuto.")
+        except Exception as e:
+            log.error("Erro no monitor de inatividade do Dashboard: %s", e)
+        finally:
+            if not getattr(self, "_destroyed", False) and self.on_switch_mode is not None:
+                try:
+                    if self.root.winfo_exists():
+                        self._idle_kiosk_job = self.root.after(1000, self._tick_idle_kiosk)
+                except (tk.TclError, AttributeError):
+                    pass
+
     def _abrir_configuracoes(self):
         """Abre o diálogo de configurações."""
         t = TEMAS["default"]
@@ -1049,7 +1212,7 @@ class App:
         win = tk.Toplevel(self.root)
         win.title("Configurações")
         win.configure(bg=bg)
-        setup_dialog(win, self.root, min_width=450, min_height=350,
+        setup_dialog(win, self.root, min_width=450, min_height=430,
                      resizable=(False, False), escape_close=True)
 
         def forcar_backup():
@@ -1122,11 +1285,50 @@ class App:
             bd=0, bg=field, fg=fg, activebackground=select, activeforeground=fg,
             padx=15, pady=4, cursor="hand2",
         ).pack(side="right")
+
+        # Separator
+        tk.Frame(grid_frame, bg="#444", height=1).pack(fill="x", pady=10)
+
+        # Row 6: Retorno automático ao Totem (Kiosk)
+        idle_ativo_atual, idle_s_atual = obter_config_idle_dashboard(self.config)
+        var_idle_ativo = tk.BooleanVar(value=idle_ativo_atual)
+        r6 = tk.Frame(grid_frame, bg=bg)
+        r6.pack(fill="x", pady=5)
+        tk.Label(r6, text="Retornar ao Totem por inatividade", bg=bg, fg=fg, font=("Arial", 10), anchor="w").pack(side="left")
+        tk.Checkbutton(r6, variable=var_idle_ativo, bd=0, highlightthickness=0, bg=bg, selectcolor=select, activebackground=bg).pack(side="right")
+
+        r7 = tk.Frame(grid_frame, bg=bg)
+        r7.pack(fill="x", pady=5)
+        tk.Label(r7, text="Tempo de inatividade (segundos, 30–3600)", bg=bg, fg=fg, font=("Arial", 10), anchor="w").pack(side="left")
+        entry_idle_s = tk.Entry(r7, width=7, bd=0, highlightthickness=0, bg=field, fg=fg, insertbackground=fg, justify="center")
+        entry_idle_s.insert(0, str(idle_s_atual))
+        entry_idle_s.pack(side="right", ipady=3)
         
         def salvar():
+            raw_idle_s = entry_idle_s.get().strip()
+            if not raw_idle_s.isascii() or not raw_idle_s.isdigit():
+                messagebox.showerror(
+                    "Valor inválido",
+                    "Informe um número inteiro entre 30 e 3600 segundos para o retorno automático.",
+                    parent=win,
+                )
+                entry_idle_s.focus_set()
+                return
+            idle_s_val = int(raw_idle_s)
+            if not (30 <= idle_s_val <= 3600):
+                messagebox.showerror(
+                    "Valor inválido",
+                    "O tempo de inatividade deve ficar entre 30 e 3600 segundos.",
+                    parent=win,
+                )
+                entry_idle_s.focus_set()
+                return
             self.config.pop("escolher_maquina_entrada", None)
             self.config["confirmar_saida"] = var_confirma.get()
+            self.config["dashboard_idle_kiosk_ativo"] = bool(var_idle_ativo.get())
+            self.config["dashboard_idle_kiosk_s"] = idle_s_val
             save_config(self.config)
+            self._reconfigurar_retorno_kiosk()
             win.destroy()
 
         # Bottom Bar
@@ -1191,7 +1393,7 @@ class App:
             return False
 
         # User is entering — determine machine from combobox
-        maquina_real = self.combo_maquina.get()
+        maquina_real = formatar_maquina_edicao(self.combo_maquina.get()) or "-"
 
         try:
             resultado = processar_entrada(
@@ -1229,7 +1431,7 @@ class App:
         if matricula == "Matrícula" or matricula == "":
             matricula = ""
 
-        if matricula and len(matricula) < 6:
+        if matricula and not validar_matricula_comum(matricula):
             self._show_toast("A matrícula deve ter 6 dígitos.")
             return
 
@@ -1259,7 +1461,7 @@ class App:
             if not res:
                 return
             nome, matricula = res
-            if len(matricula) < 6 or not matricula.isdigit():
+            if not validar_matricula_comum(matricula):
                 self._show_toast("A matrícula deve ter 6 dígitos.")
                 return
             nome = normalizar_nome(nome)
@@ -1337,10 +1539,11 @@ class App:
         # Sort by entrada (column index 4): oldest first (empty last)
         registros = sorted(registros, key=lambda r: r[4] if r[4] else "99:99")
 
-        # Apply filters based on var_filtro
+        # Apply filters based on var_filtro (comparação canônica de datas sem regravar histórico)
+        hoje_dt = agora().date()
         filtro = self.var_filtro.get() if hasattr(self, 'var_filtro') else "Mês"
         if filtro == "Hoje":
-            registros = [r for r in registros if r[3] == hoje]
+            registros = [r for r in registros if parse_data_br(r[3]) == hoje_dt]
         elif filtro == "Ativos":
             registros = [r for r in registros if r[8] == "ATIVO"]
 
@@ -1372,6 +1575,7 @@ class App:
                 tags=tags,
             )
 
+        self._aplicar_ordenacao_atual()
         self.lbl_registros.config(text=f"Registros: {len(registros)}")
         self._atualizar_dashboard()
 
@@ -1563,6 +1767,7 @@ class App:
 
         # Separator uses `field`, not `bg`
         self.sep_header.configure(bg=field)
+        self.lbl_bolsista_reminder.configure(bg=bg, fg="#F0A500")
 
         # Mode switch button (blue highlight)
         if getattr(self, "btn_switch", None):
@@ -1643,6 +1848,7 @@ class App:
             log.error("Erro ao fechar aplicação: %s", e)
 
         self._destroyed = True
+        self._parar_monitor_idle_kiosk()
         if getattr(self, "_status_job", None):
             self.root.after_cancel(self._status_job)
         if getattr(self, "_relogio_job", None):
@@ -1944,6 +2150,7 @@ class App:
 
     def destroy(self):
         self._destroyed = True
+        self._parar_monitor_idle_kiosk()
         for job_attr in [
             "_status_job", "_relogio_job", "_from_dialog_job",
             "_novidades_job", "_sheets_poll_job",

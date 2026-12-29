@@ -1222,11 +1222,25 @@ def limpar_operacoes_orfaos_pendentes(operacoes: list[tuple[str, str]]) -> None:
 
 
 @safe_query(0)
-def contar_registros_hoje(hoje: str) -> int:
+def contar_registros_hoje(hoje: str | date | datetime) -> int:
+    if isinstance(hoje, datetime):
+        ref_dt = hoje.date()
+    elif isinstance(hoje, date):
+        ref_dt = hoje
+    elif isinstance(hoje, str):
+        ref_dt = _parse_data_calendario(hoje)
+        if ref_dt is None:
+            return 0
+    else:
+        return 0
+    p_pad = f"%/{ref_dt.month:02d}/{ref_dt.year:04d}%"
+    p_raw = f"%/{ref_dt.month}/{ref_dt.year:04d}%"
     with get_conn() as conn:
-        return conn.execute(
-            "SELECT COUNT(*) FROM registros WHERE data=?", (hoje,)
-        ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT data FROM registros WHERE data LIKE ? OR data LIKE ?",
+            (p_pad, p_raw),
+        ).fetchall()
+    return sum(1 for (val,) in rows if _parse_data_calendario(val) == ref_dt)
 
 
 @safe_query(0)

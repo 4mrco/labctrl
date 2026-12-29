@@ -85,6 +85,8 @@ DEFAULT_CONFIG = {
     "versao_registrada": "",
     "popup_expira_em": "",
     "confirmar_saida": True,
+    "dashboard_idle_kiosk_ativo": True,
+    "dashboard_idle_kiosk_s": 180,
     "backups_diarios": {},
     "orfaos_sem_saida": [],
     "maquinas_defeito": {},
@@ -367,18 +369,97 @@ def load_config() -> dict:
     return cfg
 
 
+def _validar_coord_par(val, contexto: str) -> bool:
+    return (
+        isinstance(val, (list, tuple))
+        and len(val) == 2
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in val)
+    )
+
+
 def load_layout(name: str = "lab_informatica") -> dict:
-    """Carrega e valida os dados de planta física de um laboratório a partir de layouts/<name>.json."""
-    layout_path = os.path.join(BASE_DIR, "layouts", f"{name}.json")
+    """Carrega e valida os dados de planta física confinados em layouts/<name>.json."""
+    if not isinstance(name, str):
+        raise ValueError(f"Nome de layout inválido: {name!r}")
+    clean = name.strip()
+    if clean.lower().endswith(".json"):
+        clean = clean[:-5]
+    if (
+        not clean
+        or "\x00" in clean
+        or "/" in clean
+        or "\\" in clean
+        or ".." in clean
+        or os.path.basename(clean) != clean
+    ):
+        raise ValueError(f"Nome de layout inválido ou fora de layouts/: {name!r}")
+
+    layouts_dir = os.path.realpath(os.path.join(BASE_DIR, "layouts"))
+    candidate = os.path.join(layouts_dir, f"{clean}.json")
+    layout_path = os.path.realpath(candidate)
+    try:
+        common = os.path.commonpath([layouts_dir, layout_path])
+    except ValueError as e:
+        raise ValueError(f"Caminho de layout fora de layouts/: {name!r}") from e
+    if common != layouts_dir or layout_path == layouts_dir:
+        raise ValueError(f"Caminho de layout fora de layouts/: {name!r}")
+
     if not os.path.isfile(layout_path):
         raise FileNotFoundError(f"Arquivo de layout não encontrado: {layout_path}")
-    with open(layout_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with open(layout_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise ValueError(f"Layout '{clean}' inválido (JSON corrompido): {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"Layout '{clean}' malformado: raiz deve ser objeto JSON.")
+
     required_keys = {"width", "height", "table_size", "tables", "desk_poly", "bolsista_pos", "pcs", "ml_slots"}
     missing = required_keys - set(data.keys())
     if missing:
-        raise ValueError(f"Layout '{name}' malformado. Chaves ausentes: {', '.join(sorted(missing))}")
+        raise ValueError(f"Layout '{clean}' malformado. Chaves ausentes: {', '.join(sorted(missing))}")
+
+    for dim in ("width", "height"):
+        val = data[dim]
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or val <= 0:
+            raise ValueError(f"Layout '{clean}' malformado: '{dim}' deve ser número positivo.")
+    if not _validar_coord_par(data["table_size"], "table_size"):
+        raise ValueError(f"Layout '{clean}' malformado: 'table_size' inválido.")
+    if not isinstance(data["tables"], list) or not all(_validar_coord_par(t, "tables") for t in data["tables"]):
+        raise ValueError(f"Layout '{clean}' malformado: 'tables' inválido.")
+    if (
+        not isinstance(data["desk_poly"], list)
+        or len(data["desk_poly"]) < 6
+        or len(data["desk_poly"]) % 2 != 0
+        or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in data["desk_poly"])
+    ):
+        raise ValueError(f"Layout '{clean}' malformado: 'desk_poly' inválido.")
+    if not _validar_coord_par(data["bolsista_pos"], "bolsista_pos"):
+        raise ValueError(f"Layout '{clean}' malformado: 'bolsista_pos' inválido.")
+    for mapa_key in ("pcs", "ml_slots"):
+        mapa = data[mapa_key]
+        if not isinstance(mapa, dict) or not all(_validar_coord_par(pos, mapa_key) for pos in mapa.values()):
+            raise ValueError(f"Layout '{clean}' malformado: '{mapa_key}' inválido.")
     return data
+
+
+def obter_maquinas_layout(config: dict | None = None) -> list[str]:
+    """Retorna as opções de máquina alinhadas com a planta ativa (com fallback seguro)."""
+    layout_name = (config or {}).get("layout", "lab_informatica") if isinstance(config, dict) else "lab_informatica"
+    try:
+        data = load_layout(layout_name)
+    except Exception as e:
+        log.warning("Falha ao carregar layout '%s' para opções de máquina: %s", layout_name, e)
+        return ["-", "ML"] + [f"{i:02}" for i in range(1, 21)]
+    pcs = sorted(
+        data["pcs"].keys(),
+        key=lambda k: (0, int(k)) if str(k).isdigit() else (1, str(k)),
+    )
+    opcoes = ["-"]
+    if data.get("ml_slots"):
+        opcoes.append("ML")
+    opcoes.extend(pcs)
+    return opcoes
 
 
 def get_export_dir() -> str:
@@ -451,6 +532,8 @@ def agora() -> datetime:
 
 
 def calcular_tempo(entrada: str, saida: str, data: str) -> str:
+    if not entrada or not saida:
+        return ""
     fmt = "%d/%m/%Y %H:%M"
     try:
         d_norm = normalizar_data_br(data) if parse_data_br(str(data or "")) else data
@@ -458,7 +541,10 @@ def calcular_tempo(entrada: str, saida: str, data: str) -> str:
             datetime.strptime(f"{d_norm} {saida}", fmt)
             - datetime.strptime(f"{d_norm} {entrada}", fmt)
         )
-        m = int(delta.total_seconds() // 60)
+        total_seconds = delta.total_seconds()
+        if total_seconds < 0:
+            return "—"
+        m = int(total_seconds // 60)
         return f"{m // 60:02}:{m % 60:02}"
     except Exception:
         return ""
@@ -472,14 +558,69 @@ def mes_anterior() -> str:
 
 
 PORTUGUESE_CONNECTORS = {"da", "de", "do", "das", "dos", "e"}
+_ML_SLOT_RE = re.compile(r"^ML[\s\-]*(\d+)$", re.IGNORECASE)
+
+
+def formatar_maquina_edicao(valor: str) -> str:
+    """Formata o identificador da máquina preservando ML e slots ML-X."""
+    if not valor:
+        return ""
+    s = str(valor).strip()
+    if not s:
+        return ""
+    if s == "-":
+        return "-"
+    upper = s.upper()
+    if upper == "ML":
+        return "ML"
+    m = _ML_SLOT_RE.fullmatch(s)
+    if m:
+        return f"ML-{int(m.group(1))}"
+    if upper.startswith("ML"):
+        return upper
+    if s.isascii() and s.isdigit() and len(s) == 1:
+        return s.zfill(2)
+    return s
+
+
+def obter_config_idle_dashboard(config: dict | None) -> tuple[bool, int]:
+    """Retorna (ativo, timeout_segundos) para o retorno automático Dashboard → Kiosk."""
+    cfg = config if isinstance(config, dict) else {}
+    ativo = bool(cfg.get("dashboard_idle_kiosk_ativo", True))
+    raw_s = cfg.get("dashboard_idle_kiosk_s", 180)
+    if isinstance(raw_s, int) and not isinstance(raw_s, bool):
+        timeout_s = max(30, min(3600, raw_s))
+    else:
+        timeout_s = 180
+    return ativo, timeout_s
+
+
+def validar_matricula_comum(matricula: str) -> bool:
+    """Aceita matrícula comum com exatamente 6 dígitos ASCII (inclusive zero à esquerda)."""
+    return (
+        isinstance(matricula, str)
+        and len(matricula) == 6
+        and matricula.isascii()
+        and matricula.isdigit()
+    )
 
 
 def validar_entrada_nome(proposed: str, max_len: int = 60) -> bool:
-    if len(proposed) > max_len:
+    if not isinstance(proposed, str) or len(proposed) > max_len:
         return False
-    if any(ch.isdigit() for ch in proposed):
-        return False
-    return True
+    return all(ch.isalpha() or ch in (" ", "-", "'") for ch in proposed)
+
+
+def validar_nome_completo(nome: str, min_letras: int = 3, max_len: int = 60) -> tuple[bool, str]:
+    """Valida nome no envio/salvamento (vazio, caracteres permitidos e mínimo de letras)."""
+    s = (nome or "").strip()
+    if not s:
+        return False, "Informe o nome para continuar."
+    if not validar_entrada_nome(s, max_len=max_len):
+        return False, "Use apenas letras, espaços, hífen (-) ou apóstrofo (')."
+    if sum(1 for ch in s if ch.isalpha()) < min_letras:
+        return False, f"O nome deve ter pelo menos {min_letras} letras."
+    return True, ""
 
 
 def normalizar_nome(nome: str) -> str:
@@ -1194,12 +1335,25 @@ def atualizar_registro_servico(
     status: str | None = None,
     data_ref: date | datetime | None = None,
 ) -> None:
-    """Atualiza um registro aplicando as travas de reabertura do Lote G4."""
+    """Atualiza um registro aplicando validações de nome/horário e travas do Lote G4."""
+    nome_limpo = (nome or "").strip()
+    if not nome_limpo:
+        raise ValueError("Nome não pode ficar vazio.")
+    saida_limpa = (saida or "").strip()
+    entrada_limpa = (entrada or "").strip()
+    if saida_limpa and entrada_limpa:
+        try:
+            dt_e = datetime.strptime(entrada_limpa, "%H:%M")
+            dt_s = datetime.strptime(saida_limpa, "%H:%M")
+        except ValueError:
+            dt_e = dt_s = None
+        if dt_e is not None and dt_s is not None and dt_s < dt_e:
+            raise ValueError("A saída não pode ser anterior à entrada.")
     db = _get_db()
     ref_dt = data_ref if data_ref is not None else agora().date()
     db.atualizar_registro(
         rid,
-        nome,
+        nome_limpo,
         data,
         entrada,
         saida,
